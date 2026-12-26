@@ -1234,7 +1234,14 @@ Station aa:bb:cc:dd:ee:01 (on p2p-wlp0s20-0)
         self.assertIs(saved["autoOffEnabled"], True)
         self.assertEqual(saved["autoOffSeconds"], 300)
 
-        # Switching to open without specifying password clears it cleanly
+        # Open is rejected while Wi-Fi STA forces P2P-GO
+        r_open_wifi = self.run_cli("apply", stdin_text=json.dumps({"security": "open"}))
+        self.assertNotEqual(r_open_wifi.returncode, 0)
+        self.assertIn("P2P-GO", r_open_wifi.stderr)
+
+        # On Ethernet-only AP mode, switching to open without specifying password clears it cleanly
+        self.stop_daemon()
+        self.start_daemon(extra_env={"STUB_UPLINK": "enp0s31f6", "STUB_STA_CONNECTED": "0", "STUB_PHY": "no_ir"})
         r_open = self.run_cli("apply", stdin_text=json.dumps({"security": "open"}))
         self.assertEqual(r_open.returncode, 0, r_open.stderr)
         saved_open = json.loads(cfg_path.read_text(encoding="utf-8"))
