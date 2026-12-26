@@ -46,6 +46,10 @@ in
       inherit lib pkgs vmCfg physicalCfg qylockOverrideCfg;
     };
 
+    hotspot-contract = import ./hotspot.nix {
+      inherit lib pkgs self;
+    };
+
     quickshell-js-tests =
       pkgs.runCommand "quickshell-js-tests" {
         nativeBuildInputs = [pkgs.nodejs];

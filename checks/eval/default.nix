@@ -15,4 +15,5 @@ lib.mergeAttrsList [
   (import ./shell-style.nix {inherit lib pkgs checkLib;})
   (import ./system-polish.nix {inherit lib pkgs self checkLib;})
   (import ./swap.nix {inherit lib pkgs self checkLib;})
+  (import ./hotspot.nix {inherit lib pkgs checkLib;})
 ]

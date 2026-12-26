@@ -7,6 +7,7 @@
     quickshell = prev.quickshell;
   };
   nixos-shell = final.callPackage ./nixos-shell {};
+  nixos-hotspot = final.callPackage ./nixos-hotspot {};
   nixos-theme = final.callPackage ./nixos-theme {
     stateLib = import ../lib/state.nix {inherit (final) lib;};
   };
