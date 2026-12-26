@@ -21,7 +21,7 @@ A tightly spaced cluster of connectivity, display brightness, audio, and battery
 _Avoid_: Status pill, tray box, indicator capsule, gear button
 
 **Flyout Menu**:
-A single-purpose popup surface anchored beneath its triggering top-bar item (such as Wi-Fi, Bluetooth, Brightness, Audio, Battery/Power, Weather, Clock, Notifications, or Todo), distinct from the combined Control Center hub.
+A single-purpose popup surface anchored beneath its triggering top-bar item (such as Wi-Fi, Bluetooth, Brightness, Audio, Battery/Power, Weather, Clock, Notifications, or Todo), or right-aligned when opened from a Control Center tile (such as **Hotspot**), distinct from the combined Control Center hub.
 _Avoid_: Dropdown, widget popup, mini-drawer
 
 **Theme Engine**:
@@ -63,3 +63,7 @@ _Avoid_: Quick bar, clock tray, hover icons
 **Updates Menu**:
 The **Flyout Menu** anchored immediately to the right of the top-bar clock that checks for flake input updates and launches interactive `nixcli` maintenance actions.
 _Avoid_: Update notifier, software center, package manager popup
+
+**Hotspot**:
+The **Host**'s wireless internet-sharing access point controlled from a Control Center tile (left-click toggles, right-click opens its right-aligned **Flyout Menu** with no top-bar icon), capable of sharing wired Ethernet or an active Wi-Fi uplink concurrently.
+_Avoid_: Tethering, repeater, SoftAP, Wi-Fi Direct menu

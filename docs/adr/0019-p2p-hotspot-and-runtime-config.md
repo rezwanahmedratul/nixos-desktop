@@ -1,0 +1,10 @@
+# Concurrent P2P-GO Hotspot, unpatched iwlwifi, and Runtime Layer config
+
+We will implement the **Hotspot** feature using `wpa_supplicant` Wi-Fi Direct (`P2P-GO`) for concurrent Wi-Fi uplink sharing (matching Windows Mobile Hotspot), staying on the unpatched upstream `iwlwifi` kernel, and persisting editable **Hotspot** settings in the **Runtime Layer** (`$XDG_STATE_HOME/nixos/hotspot.json`, seeded from optional **Declarative Layer** defaults) as an explicit exception to [ADR-0017](0017-declarative-only-shell-no-settings-window.md). Live probes on `zbook` (Intel Raptor Lake CNVi `8086:51f1`, `iwlwifi`, kernel `7.4.0`, `wpa_supplicant v2.12.2`) proved that `P2P-GO` on 2.4 GHz (channel 6) runs concurrently alongside an active 5 GHz Wi-Fi uplink (`#channels <= 2`), while classic `hostapd` cross-band AP fails (`#channels <= 1`) and all 5 GHz AP / `P2P-GO` attempts are blocked by Intel's self-managed Location-Aware Regulatory (LAR) `no IR` firmware flag.
+
+## Considered Options
+
+- **Classic `hostapd` / `create_ap` / `nmcli device wifi hotspot` only**: Rejected for Wi-Fi-to-Wi-Fi sharing because `iwlwifi` limits `managed + AP` to `#channels <= 1`, preventing cross-band hotspot sharing while connected to a 5 GHz router.
+- **Out-of-tree patched `iwlwifi` kernel module to clear `no IR` on 5 GHz**: Rejected because `lar_disable` was removed upstream due to firmware crashes, and maintaining an out-of-tree kernel patch risks breakage on every kernel bump. Instead, the **Hotspot** **Flyout Menu** degrades gracefully and explains why 5 GHz is unavailable on self-managed LAR hardware.
+- **Strictly declarative Hotspot configuration in `variables.nix` only**: Rejected because the user needs to edit SSID, encryption, password, band, max devices, and idle auto-off live from the **Desktop Shell** without running `nixos-rebuild`.
+- **Top-bar icon or embedding Hotspot inside `WifiMenu`**: Rejected to keep the top bar minimal ([ADR-0016](0016-single-shell-transparent-bar-and-flyouts.md)); instead, a Control Center tile toggles on left-click and opens a separate right-aligned **Hotspot** **Flyout Menu** on right-click.
