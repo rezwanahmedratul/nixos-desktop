@@ -16,6 +16,7 @@ from hotspot_common import (  # noqa: E402
     build_status,
     ensure_runtime_config,
     send_daemon_request,
+    update_runtime_config,
 )
 
 
@@ -30,28 +31,55 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "command",
-        choices=("start", "stop", "toggle", "status", "capabilities"),
+        choices=("start", "stop", "toggle", "status", "capabilities", "clients", "set-auto-off"),
         help="Hotspot action to perform.",
+    )
+    parser.add_argument(
+        "value",
+        nargs="?",
+        help="Action argument (on|off for set-auto-off).",
     )
     args = parser.parse_args(argv)
 
     socket_path = os.environ.get("NIXOS_HOTSPOT_SOCKET", DEFAULT_SOCKET_PATH)
 
     try:
-        cfg = ensure_runtime_config()
+        if args.command == "set-auto-off":
+            if args.value not in ("on", "off"):
+                print("nixos-hotspot: set-auto-off requires 'on' or 'off'", file=sys.stderr)
+                return 1
+            auto_off_enabled = args.value == "on"
+            cfg = update_runtime_config({"autoOffEnabled": auto_off_enabled})
+        else:
+            if args.value is not None:
+                print(f"nixos-hotspot: unexpected argument {args.value!r} for {args.command}", file=sys.stderr)
+                return 1
+            cfg = ensure_runtime_config()
     except (ValidationError, OSError, json.JSONDecodeError) as exc:
         print(f"nixos-hotspot: config error: {exc}", file=sys.stderr)
         return 1
 
     payload: dict = {"action": args.command}
-    if args.command in ("start", "toggle", "status"):
+    if args.command in ("start", "toggle", "status", "clients", "set-auto-off"):
         payload["config"] = cfg
+    if args.command == "set-auto-off":
+        payload["autoOffEnabled"] = cfg["autoOffEnabled"]
 
     try:
         resp = send_daemon_request(socket_path, payload)
     except (FileNotFoundError, ConnectionRefusedError, OSError) as exc:
-        if args.command == "status":
+        if args.command in ("status", "set-auto-off"):
             _print_json(build_status(state="off", config=cfg))
+            return 0
+        if args.command == "clients":
+            _print_json(
+                {
+                    "clients": [],
+                    "clientCount": 0,
+                    "maxClients": cfg["maxClients"],
+                    "idleSecondsRemaining": None,
+                }
+            )
             return 0
         print(f"nixos-hotspot: cannot reach nixos-hotspotd at {socket_path}: {exc}", file=sys.stderr)
         return 1
@@ -61,6 +89,20 @@ def main(argv: list[str] | None = None) -> int:
             print(f"nixos-hotspot: {resp.get('error', 'unknown error')}", file=sys.stderr)
             return 1
         _print_json(resp["capabilities"])
+        return 0
+
+    if args.command == "clients":
+        if not resp.get("ok"):
+            print(f"nixos-hotspot: {resp.get('error', 'unknown error')}", file=sys.stderr)
+            return 1
+        _print_json(
+            {
+                "clients": resp.get("clients", []),
+                "clientCount": resp.get("clientCount", 0),
+                "maxClients": resp.get("maxClients", cfg["maxClients"]),
+                "idleSecondsRemaining": resp.get("idleSecondsRemaining"),
+            }
+        )
         return 0
 
     status = resp.get("status")

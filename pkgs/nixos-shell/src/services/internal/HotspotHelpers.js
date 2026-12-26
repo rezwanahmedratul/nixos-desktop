@@ -206,6 +206,66 @@ function formatClientLabel(client) {
   return mac || "Unknown"
 }
 
+function formatClientDetail(client) {
+  if (!client || typeof client !== "object") return ""
+  const host = String(client.hostname || "").trim()
+  const ip = String(client.ip || "").trim()
+  const mac = String(client.mac || "").trim()
+  if (host) {
+    if (ip && mac) return ip + " · " + mac
+    return ip || mac
+  }
+  if (ip) return mac
+  return ""
+}
+
+function mergeClients(stationMacs, leases) {
+  if (!Array.isArray(stationMacs) || stationMacs.length === 0) return []
+  const leaseMap = {}
+  if (Array.isArray(leases)) {
+    for (let i = 0; i < leases.length; i++) {
+      const entry = leases[i]
+      if (!entry || typeof entry !== "object") continue
+      const key = String(entry.mac || "").trim().toLowerCase()
+      if (!key) continue
+      const host = String(entry.hostname || "").trim()
+      leaseMap[key] = {
+        ip: String(entry.ip || "").trim(),
+        hostname: host === "*" ? "" : host
+      }
+    }
+  } else if (leases && typeof leases === "object") {
+    const keys = Object.keys(leases)
+    for (let i = 0; i < keys.length; i++) {
+      const rawKey = keys[i]
+      const entry = leases[rawKey]
+      if (!entry || typeof entry !== "object") continue
+      const key = String(rawKey).trim().toLowerCase()
+      if (!key) continue
+      const host = String(entry.hostname || "").trim()
+      leaseMap[key] = {
+        ip: String(entry.ip || "").trim(),
+        hostname: host === "*" ? "" : host
+      }
+    }
+  }
+
+  const out = []
+  const seen = {}
+  for (let i = 0; i < stationMacs.length; i++) {
+    const mac = String(stationMacs[i] || "").trim().toLowerCase()
+    if (!mac || seen[mac]) continue
+    seen[mac] = true
+    const lease = leaseMap[mac] || {}
+    out.push({
+      mac: mac,
+      ip: _asNullableString(lease.ip),
+      hostname: _asNullableString(lease.hostname)
+    })
+  }
+  return out
+}
+
 function escapeWifiQrField(value) {
   return String(value === undefined || value === null ? "" : value).replace(/([\\;,:"])/g, "\\$1")
 }

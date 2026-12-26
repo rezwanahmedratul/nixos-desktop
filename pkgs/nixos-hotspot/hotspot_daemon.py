@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import pwd
 import re
@@ -68,6 +69,9 @@ class HotspotState:
     hostapd_conf_path: Path | None = None
     iptables_applied: bool = False
     saved_ip_forward: str | None = None
+    clients: list[dict[str, Any]] = field(default_factory=list)
+    idle_since: float | None = None
+    idle_seconds_remaining: int | None = None
     error: str | None = None
 
 
@@ -182,6 +186,55 @@ def detect_uplink(sta_iface: str | None = None) -> tuple[str | None, str | None]
         except json.JSONDecodeError:
             pass
     return None, None
+
+
+def parse_station_dump(text: str) -> list[str]:
+    macs: list[str] = []
+    seen: set[str] = set()
+    for raw in text.splitlines():
+        m = re.match(r"^\s*Station\s+([0-9a-fA-F:]{17})\b", raw)
+        if not m:
+            continue
+        mac = m.group(1).lower()
+        if mac not in seen:
+            seen.add(mac)
+            macs.append(mac)
+    return macs
+
+
+def parse_dnsmasq_leases(text: str) -> dict[str, dict[str, str]]:
+    leases: dict[str, dict[str, str]] = {}
+    for raw in text.splitlines():
+        parts = raw.split()
+        if len(parts) < 4:
+            continue
+        mac = parts[1].lower()
+        ip = parts[2]
+        hostname = "" if parts[3] == "*" else parts[3]
+        leases[mac] = {"ip": ip, "hostname": hostname}
+    return leases
+
+
+def merge_clients(
+    station_macs: list[str],
+    leases: dict[str, dict[str, str]],
+) -> list[dict[str, str]]:
+    clients: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for raw_mac in station_macs:
+        mac = raw_mac.lower()
+        if mac in seen:
+            continue
+        seen.add(mac)
+        lease = leases.get(mac, {})
+        clients.append(
+            {
+                "mac": mac,
+                "ip": lease.get("ip", ""),
+                "hostname": lease.get("hostname", ""),
+            }
+        )
+    return clients
 
 
 def _parse_iw_list(iw_text: str) -> dict[str, Any]:
@@ -527,18 +580,118 @@ def _build_persistent_group_args(cfg: dict[str, Any], bssid: str) -> list[str]:
 
 
 class HotspotController:
-    def __init__(self, daemon_cfg: dict[str, Any]) -> None:
+    def __init__(
+        self,
+        daemon_cfg: dict[str, Any],
+        *,
+        clock: Any = None,
+        idle_poll_interval: float | None = None,
+        station_dump_fn: Any = None,
+    ) -> None:
         self.cfg = daemon_cfg
         self.state_dir = Path(daemon_cfg.get("stateDir", DEFAULT_STATE_DIR))
+        self.lease_file = self.state_dir / "dnsmasq.leases"
         self.ip_forward_path = Path(daemon_cfg.get("ipForwardPath", DEFAULT_IP_FORWARD_PATH))
         self.subnet = str(daemon_cfg.get("subnet", DEFAULT_SUBNET))
         self.gateway = str(daemon_cfg.get("gateway", DEFAULT_GATEWAY))
         self.dhcp_start = str(daemon_cfg.get("dhcpStart", DEFAULT_DHCP_START))
         self.dhcp_end = str(daemon_cfg.get("dhcpEnd", DEFAULT_DHCP_END))
         self.default_max_clients = int(daemon_cfg.get("defaultMaxClients", 8))
+        self.clock = clock or time.monotonic
+        self.idle_poll_interval = (
+            float(idle_poll_interval)
+            if idle_poll_interval is not None
+            else float(daemon_cfg.get("idlePollInterval", 1.0))
+        )
+        self.station_dump_fn = station_dump_fn
         self.lock = threading.Lock()
         self.rt = HotspotState()
+        self._stop_monitor = threading.Event()
+        self._monitor_thread: threading.Thread | None = None
         self.state_dir.mkdir(parents=True, exist_ok=True)
+
+    def _read_clients_locked(self) -> list[dict[str, str]]:
+        iface = self.rt.ap_iface or self.rt.go_iface
+        if not iface:
+            return []
+        if self.station_dump_fn is not None:
+            station_text = self.station_dump_fn(iface)
+        else:
+            proc = _run(["iw", "dev", iface, "station", "dump"], check=False)
+            station_text = proc.stdout if proc.returncode == 0 else ""
+        station_macs = parse_station_dump(station_text)
+        lease_text = ""
+        if self.lease_file.is_file():
+            try:
+                lease_text = self.lease_file.read_text(encoding="utf-8")
+            except OSError:
+                lease_text = ""
+        leases = parse_dnsmasq_leases(lease_text)
+        return merge_clients(station_macs, leases)
+
+    def _refresh_clients_and_idle_locked(self) -> bool:
+        if self.rt.state != "on":
+            self.rt.clients = []
+            self.rt.idle_since = None
+            self.rt.idle_seconds_remaining = None
+            return False
+
+        clients = self._read_clients_locked()
+        self.rt.clients = clients
+        auto_off_enabled = bool(self.rt.config.get("autoOffEnabled", True))
+        auto_off_seconds = int(self.rt.config.get("autoOffSeconds", 300))
+
+        if clients or not auto_off_enabled:
+            self.rt.idle_since = None
+            self.rt.idle_seconds_remaining = None
+            return False
+
+        now = float(self.clock())
+        if self.rt.idle_since is None:
+            self.rt.idle_since = now
+        elapsed = max(0.0, now - self.rt.idle_since)
+        if elapsed >= auto_off_seconds:
+            self.rt.idle_seconds_remaining = 0
+            return True
+        self.rt.idle_seconds_remaining = max(1, int(math.ceil(auto_off_seconds - elapsed)))
+        return False
+
+    def tick_idle(self) -> bool:
+        with self.lock:
+            should_stop = self._refresh_clients_and_idle_locked()
+            if not should_stop:
+                return False
+            self.rt.state = "stopping"
+            self._teardown_locked()
+            self.rt.state = "off"
+            self.rt.error = None
+            return True
+
+    def _monitor_loop(self) -> None:
+        interval = max(0.05, self.idle_poll_interval)
+        while not self._stop_monitor.wait(interval):
+            try:
+                self.tick_idle()
+            except Exception:
+                pass
+
+    def start_monitor(self) -> None:
+        if self._monitor_thread is not None and self._monitor_thread.is_alive():
+            return
+        self._stop_monitor.clear()
+        self._monitor_thread = threading.Thread(
+            target=self._monitor_loop,
+            name="hotspot-idle-monitor",
+            daemon=True,
+        )
+        self._monitor_thread.start()
+
+    def stop_monitor(self) -> None:
+        self._stop_monitor.set()
+        thread = self._monitor_thread
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=2.0)
+        self._monitor_thread = None
 
     def _status_dict(self, cfg_override: dict[str, Any] | None = None) -> dict[str, Any]:
         cfg = self.rt.config or cfg_override or {}
@@ -552,8 +705,8 @@ class HotspotController:
             gateway=self.gateway,
             subnet=self.subnet,
             frequency=self.rt.frequency,
-            clients=[],
-            idle_seconds_remaining=None,
+            clients=list(self.rt.clients),
+            idle_seconds_remaining=self.rt.idle_seconds_remaining,
             error=self.rt.error,
         )
 
@@ -707,6 +860,9 @@ class HotspotController:
         self.rt.frequency = None
         self.rt.uplink = None
         self.rt.uplink_type = None
+        self.rt.clients = []
+        self.rt.idle_since = None
+        self.rt.idle_seconds_remaining = None
 
     def _start_p2p_go_locked(
         self,
@@ -871,7 +1027,7 @@ class HotspotController:
             self._apply_iptables(ap_iface, uplink)
 
             # Start isolated dnsmasq
-            lease_file = self.state_dir / "dnsmasq.leases"
+            lease_file = self.lease_file
             pid_file = self.state_dir / "dnsmasq.pid"
             lease_file.touch(exist_ok=True)
             os.chmod(lease_file, 0o644)
@@ -911,6 +1067,10 @@ class HotspotController:
 
             self.rt.state = "on"
             self.rt.error = None
+            self.rt.clients = []
+            self.rt.idle_since = None
+            self.rt.idle_seconds_remaining = None
+            self._refresh_clients_and_idle_locked()
             return {"ok": True, "status": self._status_dict(cfg)}
         except Exception as exc:
             self._teardown_locked()
@@ -920,7 +1080,7 @@ class HotspotController:
 
     def handle_request(self, req: dict[str, Any]) -> dict[str, Any]:
         action = req.get("action")
-        if action not in ("start", "stop", "toggle", "status", "capabilities"):
+        if action not in ("start", "stop", "toggle", "status", "capabilities", "clients", "set-auto-off"):
             return {"ok": False, "error": f"Unknown action: {action!r}"}
 
         requested_mode = req.get("mode")
@@ -939,6 +1099,44 @@ class HotspotController:
                     return {"ok": False, "error": str(exc), "status": self._status_dict()}
 
             if action == "status":
+                if self.rt.state == "on":
+                    self._refresh_clients_and_idle_locked()
+                return {"ok": True, "status": self._status_dict(cfg_override)}
+
+            if action == "clients":
+                if self.rt.state == "on":
+                    self._refresh_clients_and_idle_locked()
+                status = self._status_dict(cfg_override)
+                return {
+                    "ok": True,
+                    "clients": list(self.rt.clients),
+                    "clientCount": len(self.rt.clients),
+                    "maxClients": status.get("maxClients"),
+                    "idleSecondsRemaining": self.rt.idle_seconds_remaining,
+                    "status": status,
+                }
+
+            if action == "set-auto-off":
+                raw_enabled = req.get("autoOffEnabled", req.get("enabled"))
+                if not isinstance(raw_enabled, bool):
+                    return {
+                        "ok": False,
+                        "error": "autoOffEnabled must be a boolean.",
+                        "status": self._status_dict(cfg_override),
+                    }
+                if self.rt.config:
+                    updated = dict(self.rt.config)
+                    updated["autoOffEnabled"] = raw_enabled
+                    self.rt.config = updated
+                elif cfg_override is not None:
+                    updated = dict(cfg_override)
+                    updated["autoOffEnabled"] = raw_enabled
+                    self.rt.config = updated
+                if not raw_enabled:
+                    self.rt.idle_since = None
+                    self.rt.idle_seconds_remaining = None
+                elif self.rt.state == "on":
+                    self._refresh_clients_and_idle_locked()
                 return {"ok": True, "status": self._status_dict(cfg_override)}
 
             if action == "stop":
@@ -965,6 +1163,7 @@ class HotspotController:
             return self._start_locked(cfg_override, requested_mode)
 
     def shutdown(self) -> None:
+        self.stop_monitor()
         with self.lock:
             self._teardown_locked()
             self.rt.state = "off"
@@ -1023,6 +1222,7 @@ def main(argv: list[str] | None = None) -> int:
     signal.signal(signal.SIGINT, _on_signal)
 
     server, owns_socket = _get_listen_socket(socket_path)
+    controller.start_monitor()
     try:
         while not stop_event.is_set():
             try:

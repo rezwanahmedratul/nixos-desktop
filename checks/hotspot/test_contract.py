@@ -954,6 +954,195 @@ class HotspotContractTest(unittest.TestCase):
         self.assertFalse((self.run_dir / "hostapd.conf").exists())
         self.assertEqual(self.ip_forward.read_text(encoding="utf-8").strip(), "0")
 
+    # ── Slice 14: Client station/lease merge & CLI clients / set-auto-off ───
+    def test_parses_and_merges_station_dump_and_dnsmasq_leases(self):
+        import hotspot_daemon
+
+        station_dump = """\
+Station AA:BB:CC:DD:EE:01 (on p2p-wlp0s20-0)
+\tinactive time:\t120 ms
+\tsignal:\t\t-42 dBm
+Station aa:bb:cc:dd:ee:02 (on p2p-wlp0s20-0)
+\tinactive time:\t400 ms
+Station aa:bb:cc:dd:ee:03 (on p2p-wlp0s20-0)
+\tinactive time:\t50 ms
+Station aa:bb:cc:dd:ee:01 (on p2p-wlp0s20-0)
+"""
+        leases_text = """\
+1735250000 aa:bb:cc:dd:ee:01 10.42.0.10 pixel-9 01:aa:bb:cc:dd:ee:01
+1735250000 AA:BB:CC:DD:EE:02 10.42.0.11 * *
+1735250000 aa:bb:cc:dd:ee:ff 10.42.0.99 stale-laptop 01:aa:bb:cc:dd:ee:ff
+"""
+        macs = hotspot_daemon.parse_station_dump(station_dump)
+        self.assertEqual(
+            macs,
+            ["aa:bb:cc:dd:ee:01", "aa:bb:cc:dd:ee:02", "aa:bb:cc:dd:ee:03"],
+        )
+        leases = hotspot_daemon.parse_dnsmasq_leases(leases_text)
+        merged = hotspot_daemon.merge_clients(macs, leases)
+        self.assertEqual(
+            merged,
+            [
+                {"mac": "aa:bb:cc:dd:ee:01", "ip": "10.42.0.10", "hostname": "pixel-9"},
+                {"mac": "aa:bb:cc:dd:ee:02", "ip": "10.42.0.11", "hostname": ""},
+                {"mac": "aa:bb:cc:dd:ee:03", "ip": "", "hostname": ""},
+            ],
+        )
+
+    # ── Slice 15: Idle auto-off tick, reset on join, toggle off, and expiry ─
+    def test_idle_auto_off_tick_reset_toggle_and_clean_shutdown(self):
+        import hotspot_daemon
+
+        now = [100.0]
+        stations = [""]
+        daemon_cfg = json.loads(self.daemon_cfg_path.read_text(encoding="utf-8"))
+        ctrl = hotspot_daemon.HotspotController(
+            daemon_cfg,
+            clock=lambda: now[0],
+            station_dump_fn=lambda _iface: stations[0],
+        )
+
+        # Point PATH at stub binaries so teardown exercises real cleanup code
+        old_path = os.environ.get("PATH", "")
+        os.environ["PATH"] = f"{self.stub_dir}:{old_path}"
+        try:
+            cfg = {
+                "ssid": "idle-test",
+                "security": "wpa2-psk",
+                "password": "ValidPassword1",
+                "band": "2.4ghz",
+                "maxClients": 8,
+                "autoOffEnabled": True,
+                "autoOffSeconds": 300,
+            }
+            # Simulate active hotspot via real controller start
+            resp = ctrl.handle_request({"action": "start", "config": cfg})
+            self.assertTrue(resp["ok"], resp)
+            self.assertEqual(resp["status"]["state"], "on")
+            self.assertEqual(resp["status"]["idleSecondsRemaining"], 300)
+            self.assertEqual(resp["status"]["clientCount"], 0)
+            self.assertEqual(self.ip_forward.read_text(encoding="utf-8").strip(), "1")
+
+            # Advance 45s with zero clients -> countdown ticks down
+            now[0] = 145.0
+            self.assertFalse(ctrl.tick_idle())
+            st = ctrl.handle_request({"action": "status"})["status"]
+            self.assertEqual(st["idleSecondsRemaining"], 255)
+            self.assertEqual(st["state"], "on")
+
+            # Client joins (with lease) -> idle timer resets immediately
+            ctrl.lease_file.write_text(
+                "1735250000 aa:bb:cc:dd:ee:01 10.42.0.10 pixel-9 *\n"
+                "1735250000 aa:bb:cc:dd:ee:ff 10.42.0.99 stale-device *\n",
+                encoding="utf-8",
+            )
+            stations[0] = "Station aa:bb:cc:dd:ee:01 (on p2p-wlp0s20-0)\n"
+            now[0] = 200.0
+            self.assertFalse(ctrl.tick_idle())
+            cl = ctrl.handle_request({"action": "clients"})
+            self.assertTrue(cl["ok"])
+            self.assertEqual(cl["clientCount"], 1)
+            self.assertEqual(
+                cl["clients"],
+                [{"mac": "aa:bb:cc:dd:ee:01", "ip": "10.42.0.10", "hostname": "pixel-9"}],
+            )
+            self.assertIsNone(cl["idleSecondsRemaining"])
+
+            # Client leaves -> fresh 300s countdown starts from 250.0
+            stations[0] = ""
+            now[0] = 250.0
+            self.assertFalse(ctrl.tick_idle())
+            st = ctrl.handle_request({"action": "status"})["status"]
+            self.assertEqual(st["idleSecondsRemaining"], 300)
+
+            # Toggle auto-off OFF mid-session without restarting hotspot
+            off_resp = ctrl.handle_request({"action": "set-auto-off", "autoOffEnabled": False})
+            self.assertTrue(off_resp["ok"])
+            self.assertEqual(off_resp["status"]["state"], "on")
+            self.assertIs(off_resp["status"]["autoOffEnabled"], False)
+            self.assertIsNone(off_resp["status"]["idleSecondsRemaining"])
+
+            # Advance far past timeout while auto-off is disabled -> stays on
+            now[0] = 1000.0
+            self.assertFalse(ctrl.tick_idle())
+            self.assertEqual(ctrl.rt.state, "on")
+
+            # Re-enable auto-off -> fresh 300s countdown starts at 1000.0
+            on_resp = ctrl.handle_request({"action": "set-auto-off", "autoOffEnabled": True})
+            self.assertTrue(on_resp["ok"])
+            self.assertIs(on_resp["status"]["autoOffEnabled"], True)
+            self.assertEqual(on_resp["status"]["idleSecondsRemaining"], 300)
+
+            # Invalid set-auto-off payload is rejected
+            bad = ctrl.handle_request({"action": "set-auto-off", "autoOffEnabled": "yes"})
+            self.assertFalse(bad["ok"])
+
+            # Advance 299s -> still on with 1s remaining
+            now[0] = 1299.0
+            self.assertFalse(ctrl.tick_idle())
+            self.assertEqual(ctrl.rt.state, "on")
+            self.assertEqual(ctrl.rt.idle_seconds_remaining, 1)
+
+            # Advance to 300s -> cleanly stops hotspot without disturbing STA
+            now[0] = 1300.0
+            self.assertTrue(ctrl.tick_idle())
+            st_off = ctrl.handle_request({"action": "status"})["status"]
+            self.assertEqual(st_off["state"], "off")
+            self.assertIs(st_off["active"], False)
+            self.assertEqual(st_off["clients"], [])
+            self.assertIsNone(st_off["idleSecondsRemaining"])
+            self.assertEqual(self.ip_forward.read_text(encoding="utf-8").strip(), "0")
+            self.assertFalse((self.stub_state / "go_active").exists())
+            self.assertFalse((self.stub_state / "sta_disconnected").exists())
+            chains = json.loads((self.stub_state / "iptables_chains.json").read_text(encoding="utf-8"))
+            for key in chains.keys():
+                self.assertNotIn("nixos-hotspot-", key)
+        finally:
+            ctrl.shutdown()
+            os.environ["PATH"] = old_path
+
+    # ── Slice 16: CLI set-auto-off persists atomically with 0600 ────────────
+    def test_cli_set_auto_off_persists_0600_and_clients_command(self):
+        # Offline persistence preserves other fields and 0600 mode
+        r_seed = self.run_cli("status")
+        self.assertEqual(r_seed.returncode, 0, r_seed.stderr)
+        cfg_path = self.xdg_state / "nixos" / "hotspot.json"
+        before = json.loads(cfg_path.read_text(encoding="utf-8"))
+
+        r_bad = self.run_cli("set-auto-off", "maybe")
+        self.assertNotEqual(r_bad.returncode, 0)
+
+        r_off = self.run_cli("set-auto-off", "off")
+        self.assertEqual(r_off.returncode, 0, r_off.stderr)
+        after = json.loads(cfg_path.read_text(encoding="utf-8"))
+        self.assertEqual(stat.S_IMODE(cfg_path.stat().st_mode), 0o600)
+        self.assertIs(after["autoOffEnabled"], False)
+        self.assertEqual(after["ssid"], before["ssid"])
+        self.assertEqual(after["password"], before["password"])
+
+        # Online CLI set-auto-off updates running daemon without restarting
+        self.start_daemon()
+        r_start = self.run_cli("start")
+        self.assertEqual(r_start.returncode, 0, r_start.stderr)
+        st_start = json.loads(r_start.stdout)
+        self.assertEqual(st_start["state"], "on")
+        self.assertIsNone(st_start["idleSecondsRemaining"])
+
+        r_on = self.run_cli("set-auto-off", "on")
+        self.assertEqual(r_on.returncode, 0, r_on.stderr)
+        st_on = json.loads(r_on.stdout)
+        self.assertEqual(st_on["state"], "on")
+        self.assertIs(st_on["autoOffEnabled"], True)
+        self.assertEqual(st_on["idleSecondsRemaining"], 300)
+
+        r_clients = self.run_cli("clients")
+        self.assertEqual(r_clients.returncode, 0, r_clients.stderr)
+        cl = json.loads(r_clients.stdout)
+        self.assertEqual(cl["clients"], [])
+        self.assertEqual(cl["clientCount"], 0)
+        self.assertEqual(cl["maxClients"], 8)
+        self.assertEqual(cl["idleSecondsRemaining"], 300)
+
 
 if __name__ == "__main__":
     unittest.main()

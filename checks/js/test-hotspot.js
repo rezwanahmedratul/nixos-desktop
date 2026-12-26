@@ -127,14 +127,52 @@ assert.equal(hs.formatUplinkLabel("CloudflareWARP", "warp"), "WARP (CloudflareWA
 assert.equal(hs.formatUplinkLabel("", ""), "None")
 
 // ------------------------------------------------ #60 & #61 helper contracts
+assert.equal(hs.formatIdleCountdown(300), "5:00")
 assert.equal(hs.formatIdleCountdown(272), "4:32")
+assert.equal(hs.formatIdleCountdown(60), "1:00")
+assert.equal(hs.formatIdleCountdown(59), "0:59")
 assert.equal(hs.formatIdleCountdown(5), "0:05")
+assert.equal(hs.formatIdleCountdown(0), "0:00")
 assert.equal(hs.formatIdleCountdown(-1), "")
+assert.equal(hs.formatIdleCountdown(null), "")
+assert.equal(hs.formatIdleCountdown(undefined), "")
+assert.equal(hs.formatIdleCountdown("bad"), "")
 
 assert.equal(hs.formatClientLabel({ hostname: "pixel-9", ip: "10.42.0.10", mac: "aa:bb" }), "pixel-9")
 assert.equal(hs.formatClientLabel({ hostname: "", ip: "10.42.0.10", mac: "aa:bb" }), "10.42.0.10")
 assert.equal(hs.formatClientLabel({ hostname: "", ip: "", mac: "aa:bb" }), "aa:bb")
 assert.equal(hs.formatClientLabel({}), "Unknown")
+
+assert.equal(hs.formatClientDetail({ hostname: "pixel-9", ip: "10.42.0.10", mac: "aa:bb" }), "10.42.0.10 · aa:bb")
+assert.equal(hs.formatClientDetail({ hostname: "pixel-9", ip: "", mac: "aa:bb" }), "aa:bb")
+assert.equal(hs.formatClientDetail({ hostname: "", ip: "10.42.0.10", mac: "aa:bb" }), "aa:bb")
+assert.equal(hs.formatClientDetail({ hostname: "", ip: "", mac: "aa:bb" }), "")
+assert.equal(hs.formatClientDetail(null), "")
+
+assert.equal(
+  JSON.stringify(hs.mergeClients(
+    ["AA:BB:CC:DD:EE:01", "aa:bb:cc:dd:ee:02", "aa:bb:cc:dd:ee:03", "aa:bb:cc:dd:ee:01"],
+    [
+      { mac: "aa:bb:cc:dd:ee:01", ip: "10.42.0.10", hostname: "pixel-9" },
+      { mac: "AA:BB:CC:DD:EE:02", ip: "10.42.0.11", hostname: "*" },
+      { mac: "aa:bb:cc:dd:ee:ff", ip: "10.42.0.99", hostname: "stale-laptop" }
+    ]
+  )),
+  JSON.stringify([
+    { mac: "aa:bb:cc:dd:ee:01", ip: "10.42.0.10", hostname: "pixel-9" },
+    { mac: "aa:bb:cc:dd:ee:02", ip: "10.42.0.11", hostname: "" },
+    { mac: "aa:bb:cc:dd:ee:03", ip: "", hostname: "" }
+  ])
+)
+assert.equal(
+  JSON.stringify(hs.mergeClients(
+    ["aa:bb:cc:dd:ee:01"],
+    { "AA:BB:CC:DD:EE:01": { ip: "10.42.0.10", hostname: "tablet" } }
+  )),
+  JSON.stringify([{ mac: "aa:bb:cc:dd:ee:01", ip: "10.42.0.10", hostname: "tablet" }])
+)
+assert.equal(JSON.stringify(hs.mergeClients([], [])), "[]")
+assert.equal(JSON.stringify(hs.mergeClients(null, [])), "[]")
 
 assert.equal(hs.formatWifiQrPayload("my;net:1", "p\\a\"ss,2", "wpa2-psk"), "WIFI:T:WPA;S:my\\;net\\:1;P:p\\\\a\\\"ss\\,2;;")
 assert.equal(hs.formatWifiQrPayload("cafe", "", "open"), "WIFI:T:nopass;S:cafe;;")
