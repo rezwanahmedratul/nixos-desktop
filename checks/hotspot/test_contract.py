@@ -145,10 +145,10 @@ if "call" in args:
     if "GetInterface" in args:
         ifname = args[-1]
         if ifname == "p2p-wlp0s20-0" and GO_FLAG.exists():
-            print(json.dumps({"type": "o", "data": "/fi/w1/wpa_supplicant1/Interfaces/9"}))
+            print(json.dumps({"type": "o", "data": ["/fi/w1/wpa_supplicant1/Interfaces/9"]}))
             sys.exit(0)
         if ifname == "wlp0s20f3":
-            print(json.dumps({"type": "o", "data": "/fi/w1/wpa_supplicant1/Interfaces/0"}))
+            print(json.dumps({"type": "o", "data": ["/fi/w1/wpa_supplicant1/Interfaces/0"]}))
             sys.exit(0)
         print("Unknown interface", file=sys.stderr)
         sys.exit(1)
@@ -156,7 +156,7 @@ if "call" in args:
         if fail_mode == "add_persistent_group":
             print("stub AddPersistentGroup failure", file=sys.stderr)
             sys.exit(1)
-        print(json.dumps({"type": "o", "data": "/fi/w1/wpa_supplicant1/Interfaces/0/PersistentGroups/0"}))
+        print(json.dumps({"type": "o", "data": ["/fi/w1/wpa_supplicant1/Interfaces/0/PersistentGroups/0"]}))
         sys.exit(0)
     if "GroupAdd" in args:
         fail_once = STATE / "fail_next_group_add"

@@ -110,6 +110,16 @@ def _busctl_json(args: list[str], *, check: bool = True) -> Any:
     return json.loads(out)
 
 
+def _busctl_call_value(res: Any) -> str | None:
+    """Extract the first scalar output value from `busctl --json=short call`."""
+    if not isinstance(res, dict) or "data" not in res:
+        return None
+    data = res["data"]
+    if isinstance(data, list):
+        return str(data[0]) if data else None
+    return str(data) if data is not None else None
+
+
 def _parse_iw_dev() -> list[dict[str, str]]:
     proc = _run(["iw", "dev"], check=False)
     if proc.returncode != 0:
@@ -865,8 +875,7 @@ class HotspotController:
                     ["call", WPA_BUS, WPA_ROOT, WPA_BUS, "GetInterface", "s", go_iface],
                     check=False,
                 )
-                if isinstance(res, dict) and res.get("data"):
-                    go_obj = str(res["data"])
+                go_obj = _busctl_call_value(res)
             if go_obj:
                 _busctl_json(["call", WPA_BUS, go_obj, WPA_P2P, "Disconnect"], check=False)
                 _run(["busctl", "call", WPA_BUS, WPA_ROOT, WPA_BUS, "RemoveInterface", "o", go_obj], check=False)
@@ -916,10 +925,10 @@ class HotspotController:
             ["call", WPA_BUS, parent_path, WPA_P2P, "AddPersistentGroup", *pg_args],
             check=True,
         )
-        pg_path = pg_res.get("data") if isinstance(pg_res, dict) else None
+        pg_path = _busctl_call_value(pg_res)
         if not pg_path:
             raise HotspotError("wpa_supplicant AddPersistentGroup returned no object path.")
-        self.rt.pg_path = str(pg_path)
+        self.rt.pg_path = pg_path
 
         _run(
             [
@@ -964,8 +973,7 @@ class HotspotController:
             ["call", WPA_BUS, WPA_ROOT, WPA_BUS, "GetInterface", "s", go_iface],
             check=False,
         )
-        if isinstance(go_res, dict) and go_res.get("data"):
-            self.rt.go_obj_path = str(go_res["data"])
+        self.rt.go_obj_path = _busctl_call_value(go_res)
         return go_iface
 
     def _start_hostapd_locked(
