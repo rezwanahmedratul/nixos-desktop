@@ -742,7 +742,6 @@ class HotspotContractTest(unittest.TestCase):
             ("wpa2-psk", "ValidPassword1", "WPA-PSK", None, True),
             ("wpa2-wpa3-mixed", "ValidPassword1", "WPA-PSK SAE", "1", True),
             ("wpa3-sae", "ValidPassword1", "SAE", "2", True),
-            ("open", "", "NONE", None, False),
         ]
         for sec, pw, expected_km, expected_pmf, expect_psk in cases:
             with self.subTest(security=sec):
@@ -768,6 +767,23 @@ class HotspotContractTest(unittest.TestCase):
                     self.assertEqual(args[args.index("ieee80211w") : args.index("ieee80211w") + 3], ["ieee80211w", "u", expected_pmf])
                 stop_resp = self.send_raw({"action": "stop"})
                 self.assertTrue(stop_resp["ok"], stop_resp)
+
+        # Open mode is rejected cleanly on concurrent P2P-GO (live zbook probe showed no SSID/channel beacon)
+        open_cfg = {
+            "ssid": "mode-open",
+            "security": "open",
+            "password": "",
+            "band": "2.4ghz",
+            "maxClients": 4,
+            "autoOffEnabled": True,
+            "autoOffSeconds": 300,
+        }
+        caps = json.loads(self.run_cli("capabilities").stdout)
+        self.assertFalse(caps["security"]["open"]["available"])
+        self.assertIn("P2P-GO", caps["security"]["open"]["reason"])
+        open_resp = self.send_raw({"action": "start", "config": open_cfg})
+        self.assertFalse(open_resp["ok"])
+        self.assertIn("P2P-GO", open_resp["error"])
 
     # ── Slice 7: Peer UID authorization check ───────────────────────────────
     def test_rejects_unauthorized_peer_uid(self):

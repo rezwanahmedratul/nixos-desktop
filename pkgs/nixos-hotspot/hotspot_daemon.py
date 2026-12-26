@@ -427,6 +427,15 @@ def probe_capabilities(default_max_clients: int = 8) -> dict[str, Any]:
             modes.append("p2p-go")
 
     supported = bool(modes) and band24_cap["available"]
+    open_ok = "ap" in modes
+    open_cap = (
+        {"available": True, "reason": None}
+        if open_ok
+        else {
+            "available": False,
+            "reason": "Open mode is unavailable with Wi-Fi Direct (P2P-GO); disconnect Wi-Fi for Ethernet AP or use WPA2/WPA3.",
+        }
+    )
 
     return {
         "supported": supported,
@@ -439,7 +448,7 @@ def probe_capabilities(default_max_clients: int = 8) -> dict[str, Any]:
             "wpa2-psk": {"available": True, "reason": None},
             "wpa2-wpa3-mixed": {"available": True, "reason": None},
             "wpa3-sae": {"available": True, "reason": None},
-            "open": {"available": True, "reason": None},
+            "open": open_cap,
         },
         "uplink": {
             "interface": uplink,
@@ -1038,6 +1047,12 @@ class HotspotController:
             channel = int(band_info["channel"])
 
             mode = select_mode(caps, requested_mode)
+            if mode == "p2p-go" and cfg["security"] == "open":
+                sec_info = (caps.get("security") or {}).get("open") or {}
+                raise HotspotError(
+                    sec_info.get("reason")
+                    or "Open mode is unavailable with Wi-Fi Direct (P2P-GO); use WPA2/WPA3."
+                )
 
             devs_before = _parse_iw_dev()
             before_ifaces = {d["ifname"] for d in devs_before if d.get("ifname")}
