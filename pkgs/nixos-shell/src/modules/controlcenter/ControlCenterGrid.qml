@@ -103,6 +103,20 @@ Column {
         active: NightLightService.active
       })
     }
+    if (HotspotService.available) {
+      items.push({
+        key: "hotspot",
+        label: "Hotspot",
+        icon: HotspotService.iconGlyph(),
+        active: HotspotService.active || HotspotService.busy,
+        acceptedButtons: Qt.LeftButton | Qt.RightButton,
+        tooltipTitle: "Hotspot — Right-click for settings",
+        tooltipRows: [
+          { label: "Status", value: HotspotService.statusText },
+          { label: "Clients", value: HotspotService.clientCountLabel }
+        ]
+      })
+    }
     return items
   }
 
@@ -140,6 +154,14 @@ Column {
       WarpService.toggle()
     } else if (key === "nightLight") {
       NightLightService.toggle()
+    } else if (key === "hotspot") {
+      HotspotService.toggle()
+    }
+  }
+
+  function triggerTileRightClick(key) {
+    if (key === "hotspot") {
+      ShellState.openPopup("hotspot")
     }
   }
 
@@ -437,8 +459,25 @@ Column {
             id: tileMouse
             anchors.fill: parent
             hoverEnabled: true
+            acceptedButtons: tItem.modelData.acceptedButtons || Qt.LeftButton
             cursorShape: Qt.PointingHandCursor
-            onClicked: gridRoot.triggerTile(String(tItem.modelData.key))
+            onClicked: function(mouse) {
+              TooltipService.hideAll()
+              if (mouse.button === Qt.RightButton) {
+                gridRoot.triggerTileRightClick(String(tItem.modelData.key))
+              } else {
+                gridRoot.triggerTile(String(tItem.modelData.key))
+              }
+            }
+          }
+
+          TooltipTrigger {
+            enabledTooltip: String(tItem.modelData.tooltipTitle || "") !== ""
+            placement: "above"
+            allowWhilePopupOpen: true
+            targetScreen: HyprlandService.focusedOutput
+            tooltipTitle: String(tItem.modelData.tooltipTitle || "")
+            tooltipRows: Array.isArray(tItem.modelData.tooltipRows) ? tItem.modelData.tooltipRows : []
           }
         }
       }

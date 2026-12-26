@@ -458,13 +458,36 @@ in
         test "$(qs_ipc updates toggle)" = "true"
         test "$(qs_ipc updates toggle)" = "false"
 
-        # Exercise all Flyout Menu IPC targets
-        for menu in wifiMenu bluetoothMenu brightnessMenu audioMenu powerMenu clockMenu updatesMenu todoMenu; do
+        # Exercise all Flyout Menu IPC targets (including hotspotMenu)
+        for menu in wifiMenu bluetoothMenu brightnessMenu audioMenu powerMenu clockMenu updatesMenu todoMenu hotspotMenu; do
           test "$(qs_ipc "$menu" toggle)" = "true"
           test "$(qs_ipc "$menu" toggle)" = "false"
           test "$(qs_ipc "$menu" open)" = "true"
           test "$(qs_ipc "$menu" close)" = "false"
         done
+
+        # Verify hotspot popup mutual exclusion with controlCenter & clean degradation when nixos-hotspot is absent
+        test "$(qs_ipc controlCenter open)" = "true"
+        test "$(qs_ipc hotspotMenu open)" = "true"
+        test "$(qs_ipc controlCenter toggle)" = "true"
+        test "$(qs_ipc hotspotMenu toggle)" = "true"
+        test "$(qs_ipc hotspotMenu close)" = "false"
+        test "$(qs_ipc controlCenter close)" = "false"
+        hotspot_state=""
+        for _ in $(seq 1 40); do
+          hotspot_state="$(qs_ipc hotspot status 2>/dev/null || true)"
+          if printf '%s\n' "$hotspot_state" | jq -e '.probed == true' >/dev/null 2>&1; then
+            break
+          fi
+          sleep 0.1
+        done
+        printf '%s\n' "$hotspot_state" | jq -e '
+          .probed == true
+          and .available == false
+          and .supported == false
+          and .active == false
+          and .state == "off"
+        ' >/dev/null || { echo "FAIL hotspot_state=$hotspot_state" >&2; exit 1; }
 
         # Ensure zero QML runtime errors or criticals in log (ignore expected sandbox missing daemons)
         if grep -vE 'quickshell\.service\.pipewire\.loop|quickshell\.network: Network will not work' "$QS_LOG" \

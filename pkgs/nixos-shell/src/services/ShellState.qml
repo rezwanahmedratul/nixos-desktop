@@ -10,7 +10,7 @@ QtObject {
   readonly property var popupNames: [
     "controlCenter", "notifications", "launcher", "overview",
     "wallpaper", "wallhaven", "keybinds", "session", "media", "weather",
-    "wifi", "bluetooth", "brightness", "audio", "power", "clock", "updates", "todo"
+    "wifi", "bluetooth", "brightness", "audio", "power", "clock", "updates", "todo", "hotspot"
   ]
   property string activePopup: ""
   property real popupAnchorX: -1
@@ -82,6 +82,7 @@ QtObject {
   readonly property bool clockMenuOpen: activePopup === "clock"
   readonly property bool updatesMenuOpen: activePopup === "updates"
   readonly property bool todoMenuOpen: activePopup === "todo"
+  readonly property bool hotspotMenuOpen: activePopup === "hotspot"
 
   property bool dndEnabled: false
   property string launcherMode: "apps" // "apps" | "power" | "clipboard" | "emoji"
@@ -156,6 +157,7 @@ QtObject {
   function toggleClockMenu() { return togglePopup("clock") }
   function toggleUpdatesMenu() { return togglePopup("updates") }
   function toggleTodoMenu() { return togglePopup("todo") }
+  function toggleHotspotMenu() { return togglePopup("hotspot") }
 
   function openLauncher(modeName) {
     const mode = modeName || "apps"
@@ -445,5 +447,12 @@ QtObject {
     function toggle(): bool { return root.togglePopup("todo") }
     function open(): bool { return root.openPopup("todo") }
     function close(): bool { return root.closePopup("todo") }
+  }
+
+  readonly property IpcHandler _hotspotMenuIpc: IpcHandler {
+    target: "hotspotMenu"
+    function toggle(): bool { return root.togglePopup("hotspot") }
+    function open(): bool { return root.openPopup("hotspot") }
+    function close(): bool { return root.closePopup("hotspot") }
   }
 }

@@ -4,6 +4,7 @@
     ./options.nix
     ./system.nix
     ./network.nix
+    ./hotspot.nix
     ./security.nix
     ./power.nix
     ./swap.nix

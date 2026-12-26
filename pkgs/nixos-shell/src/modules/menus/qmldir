@@ -14,3 +14,4 @@ ClockMenu 1.0 ClockMenu.qml
 UpdatesMenu 1.0 UpdatesMenu.qml
 NotificationsMenu 1.0 NotificationsMenu.qml
 TodoMenu 1.0 TodoMenu.qml
+HotspotMenu 1.0 HotspotMenu.qml
