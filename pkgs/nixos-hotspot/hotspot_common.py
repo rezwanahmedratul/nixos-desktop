@@ -203,6 +203,20 @@ def ensure_runtime_config(
     return cfg
 
 
+def update_runtime_config(
+    patch: dict[str, Any],
+    config_path: Path | None = None,
+    defaults_path: Path | None = None,
+) -> dict[str, Any]:
+    path = config_path or default_config_path()
+    current = ensure_runtime_config(config_path=path, defaults_path=defaults_path)
+    merged = dict(current)
+    merged.update(patch)
+    validated = validate_config(merged)
+    _write_json_atomic_0600(path, validated)
+    return validated
+
+
 def build_status(
     *,
     state: str = "off",

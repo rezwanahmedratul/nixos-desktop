@@ -63,6 +63,10 @@ QtObject {
     return HotspotHelpers.formatClientLabel(client)
   }
 
+  function formatClientDetail(client) {
+    return HotspotHelpers.formatClientDetail(client)
+  }
+
   function _applyStatus(raw) {
     const parsed = HotspotHelpers.normalizeStatus(raw)
     if (!parsed) return false
@@ -139,6 +143,14 @@ QtObject {
   function stop() { return _runAction("stop") }
   function toggle() { return _runAction("toggle") }
 
+  function setAutoOff(enabled) {
+    if (!root.available || _autoOffProc.running) return false
+    const flag = enabled ? "on" : "off"
+    _autoOffProc.command = [root.hotspotBin, "set-auto-off", flag]
+    _autoOffProc.running = true
+    return true
+  }
+
   readonly property bool _shouldPoll: root.available
     && (ShellState.hotspotMenuOpen || ShellState.controlCenterOpen || root.active || root.busy)
 
@@ -197,6 +209,23 @@ QtObject {
           : (err !== "" ? err : ("Failed to " + (action || "toggle") + " hotspot"))
         root.state = "error"
         root.error = msg
+        root._notifyError(msg)
+      }
+      root.refresh()
+    }
+  }
+
+  readonly property Process _autoOffProc: Process {
+    stdout: StdioCollector { id: autoOffOut }
+    stderr: StdioCollector { id: autoOffErr }
+    onExited: function(exitCode) {
+      const out = String(autoOffOut.text || "").trim()
+      const err = String(autoOffErr.text || "").trim()
+      const parsed = root._applyStatus(out)
+      if (exitCode !== 0) {
+        const msg = (parsed && root.error !== "")
+          ? root.error
+          : (err !== "" ? err : "Failed to update auto-off setting")
         root._notifyError(msg)
       }
       root.refresh()

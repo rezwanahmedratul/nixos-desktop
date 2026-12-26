@@ -271,4 +271,155 @@ FlyoutMenu {
       }
     }
   }
+
+  // Connected devices card
+  Rectangle {
+    visible: HotspotService.available
+    width: parent.width
+    implicitHeight: clientsCol.implicitHeight + 20
+    radius: Style.roundingMd
+    color: Theme.surfaceContainerLow
+
+    ColumnLayout {
+      id: clientsCol
+      anchors.fill: parent
+      anchors.margins: 12
+      spacing: 8
+
+      RowLayout {
+        Layout.fillWidth: true
+
+        Text {
+          Layout.fillWidth: true
+          text: "Connected devices"
+          color: Theme.fgSurface
+          font.family: Style.fontFamily
+          font.pixelSize: 12
+          font.weight: Font.DemiBold
+        }
+
+        Text {
+          text: HotspotService.clientCountLabel
+          textFormat: Text.PlainText
+          color: Theme.fgSurfaceVariant
+          font.family: Style.monoFamily
+          font.pixelSize: 11
+        }
+      }
+
+      Text {
+        visible: HotspotService.clients.length === 0
+        Layout.fillWidth: true
+        text: HotspotService.active ? "No devices connected" : "Turn on Hotspot to see devices"
+        textFormat: Text.PlainText
+        color: Theme.fgSurfaceVariant
+        font.family: Style.fontFamily
+        font.pixelSize: 11
+      }
+
+      Repeater {
+        model: HotspotService.clients
+
+        delegate: RowLayout {
+          id: clientRow
+          required property var modelData
+          Layout.fillWidth: true
+          spacing: 8
+
+          MaterialSymbol {
+            Layout.alignment: Qt.AlignVCenter
+            text: "devices"
+            iconSize: 16
+            color: Theme.fgSurfaceVariant
+          }
+
+          ColumnLayout {
+            Layout.fillWidth: true
+            spacing: 1
+
+            Text {
+              Layout.fillWidth: true
+              text: HotspotService.formatClientLabel(clientRow.modelData)
+              textFormat: Text.PlainText
+              elide: Text.ElideRight
+              color: Theme.fgSurface
+              font.family: Style.fontFamily
+              font.pixelSize: 12
+            }
+
+            Text {
+              readonly property string detail: HotspotService.formatClientDetail(clientRow.modelData)
+              visible: detail !== ""
+              Layout.fillWidth: true
+              text: detail
+              textFormat: Text.PlainText
+              elide: Text.ElideRight
+              color: Theme.fgSurfaceVariant
+              font.family: Style.monoFamily
+              font.pixelSize: 10
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Idle auto-off card
+  Rectangle {
+    visible: HotspotService.available
+    width: parent.width
+    implicitHeight: Math.max(48, autoOffRow.implicitHeight + 18)
+    radius: Style.roundingMd
+    color: Theme.surfaceContainerLow
+
+    RowLayout {
+      id: autoOffRow
+      anchors.fill: parent
+      anchors.leftMargin: 12
+      anchors.rightMargin: 12
+      anchors.topMargin: 9
+      anchors.bottomMargin: 9
+      spacing: 10
+
+      ColumnLayout {
+        Layout.fillWidth: true
+        spacing: 2
+
+        Text {
+          Layout.fillWidth: true
+          text: HotspotService.autoOffSeconds === 300
+            ? "Auto-off (5m idle)"
+            : ("Auto-off (" + Math.max(1, Math.round(HotspotService.autoOffSeconds / 60)) + "m idle)")
+          textFormat: Text.PlainText
+          elide: Text.ElideRight
+          color: Theme.fgSurface
+          font.family: Style.fontFamily
+          font.pixelSize: 12
+          font.weight: Font.DemiBold
+        }
+
+        Text {
+          readonly property bool showCountdown: HotspotService.active
+            && HotspotService.autoOffEnabled
+            && HotspotService.clientCount === 0
+            && HotspotService.idleCountdownLabel !== ""
+          Layout.fillWidth: true
+          text: showCountdown
+            ? ("Stopping in " + HotspotService.idleCountdownLabel)
+            : (HotspotService.autoOffEnabled ? "Stops when no devices are connected" : "Stays on until turned off")
+          textFormat: Text.PlainText
+          elide: Text.ElideRight
+          color: showCountdown ? Theme.primary : Theme.fgSurfaceVariant
+          font.family: showCountdown ? Style.monoFamily : Style.fontFamily
+          font.pixelSize: 11
+        }
+      }
+
+      ToggleSwitch {
+        checked: HotspotService.autoOffEnabled
+        enabled: HotspotService.available
+        onToggled: HotspotService.setAutoOff(!HotspotService.autoOffEnabled)
+      }
+    }
+  }
 }
