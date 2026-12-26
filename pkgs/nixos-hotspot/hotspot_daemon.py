@@ -42,6 +42,7 @@ WPA_P2P = "fi.w1.wpa_supplicant1.Interface.P2PDevice"
 CHAIN_IN = "nixos-hotspot-in"
 CHAIN_FWD = "nixos-hotspot-fwd"
 CHAIN_NAT = "nixos-hotspot-nat"
+VALID_MODES = ("p2p-go", "ap")
 
 
 class HotspotError(RuntimeError):
@@ -54,6 +55,7 @@ class HotspotState:
     config: dict[str, Any] = field(default_factory=dict)
     mode: str | None = None
     go_iface: str | None = None
+    ap_iface: str | None = None
     go_obj_path: str | None = None
     p2p_parent_path: str | None = None
     sta_iface: str | None = None
@@ -62,6 +64,8 @@ class HotspotState:
     uplink_type: str | None = None
     frequency: int | None = None
     dnsmasq_proc: subprocess.Popen[str] | None = None
+    hostapd_proc: subprocess.Popen[str] | None = None
+    hostapd_conf_path: Path | None = None
     iptables_applied: bool = False
     saved_ip_forward: str | None = None
     error: str | None = None
@@ -180,40 +184,116 @@ def detect_uplink(sta_iface: str | None = None) -> tuple[str | None, str | None]
     return None, None
 
 
+def _parse_iw_list(iw_text: str) -> dict[str, Any]:
+    band1_freqs: list[tuple[int, int, str]] = []
+    band2_freqs: list[tuple[int, int, str]] = []
+    supported_modes: set[str] = set()
+    combinations: list[dict[str, Any]] = []
+
+    section = ""
+    current_band = 0
+    current_combo_lines: list[str] = []
+    freq_re = re.compile(r"\*\s+(\d+)(?:\.\d+)?\s+MHz\s+\[(\d+)\](.*)")
+    chan_limit_re = re.compile(r"#channels\s*<=\s*(\d+)")
+    group_re = re.compile(r"#\{\s*([^}]+)\s*\}")
+
+    def _flush_combo() -> None:
+        if not current_combo_lines:
+            return
+        text = " ".join(current_combo_lines)
+        current_combo_lines.clear()
+        types: set[str] = set()
+        for grp in group_re.findall(text):
+            for item in grp.split(","):
+                tok = item.strip()
+                if tok:
+                    types.add(tok)
+        m_ch = chan_limit_re.search(text)
+        max_channels = int(m_ch.group(1)) if m_ch else 1
+        if types:
+            combinations.append({"types": types, "maxChannels": max_channels})
+
+    for raw in iw_text.splitlines():
+        stripped = raw.strip()
+        if not stripped:
+            continue
+        if stripped.startswith("Supported interface modes:"):
+            _flush_combo()
+            section = "modes"
+            current_band = 0
+            continue
+        if stripped.startswith("Band 1:"):
+            _flush_combo()
+            section = "band"
+            current_band = 1
+            continue
+        if stripped.startswith("Band 2:"):
+            _flush_combo()
+            section = "band"
+            current_band = 2
+            continue
+        if stripped.startswith("Band 4:"):
+            _flush_combo()
+            section = "other"
+            current_band = 0
+            continue
+        if stripped.startswith("valid interface combinations:"):
+            _flush_combo()
+            section = "combos"
+            current_band = 0
+            continue
+        if section == "modes":
+            if stripped.startswith("* "):
+                supported_modes.add(stripped[2:].strip())
+            else:
+                section = ""
+            continue
+        if section == "band" and current_band in (1, 2):
+            m = freq_re.match(stripped)
+            if m:
+                entry = (int(m.group(1)), int(m.group(2)), m.group(3))
+                if current_band == 1:
+                    band1_freqs.append(entry)
+                else:
+                    band2_freqs.append(entry)
+            continue
+        if section == "combos":
+            if stripped.startswith("* #"):
+                _flush_combo()
+                current_combo_lines.append(stripped)
+            elif current_combo_lines and (
+                raw.startswith(("\t\t   ", "\t\t\t", "    ")) or "total" in stripped or "#channels" in stripped
+            ):
+                current_combo_lines.append(stripped)
+            else:
+                _flush_combo()
+                section = ""
+
+    _flush_combo()
+    return {
+        "band1": band1_freqs,
+        "band2": band2_freqs,
+        "supportedModes": supported_modes,
+        "combinations": combinations,
+    }
+
+
 def probe_capabilities(default_max_clients: int = 8) -> dict[str, Any]:
     devs = _parse_iw_dev()
     sta_iface, _ = _find_sta_and_p2p_mac(devs)
     uplink, uplink_type = detect_uplink(sta_iface)
-    concurrent_required = sta_iface is not None and any(d.get("ssid") for d in devs if d.get("ifname") == sta_iface)
+    sta_connected = sta_iface is not None and any(
+        bool(d.get("ssid")) for d in devs if d.get("ifname") == sta_iface
+    )
+    concurrent_required = sta_connected or (uplink_type == "wifi")
 
     proc = _run(["iw", "list"], check=False)
     iw_text = proc.stdout if proc.returncode == 0 else ""
-
-    band1_freqs: list[tuple[int, int, str]] = []
-    band2_freqs: list[tuple[int, int, str]] = []
-    current_band = 0
-    freq_re = re.compile(r"\*\s+(\d+)(?:\.\d+)?\s+MHz\s+\[(\d+)\](.*)")
-
-    for line in iw_text.splitlines():
-        stripped = line.strip()
-        if stripped.startswith("Band 1:"):
-            current_band = 1
-            continue
-        if stripped.startswith("Band 2:"):
-            current_band = 2
-            continue
-        if stripped.startswith("valid interface combinations:") or stripped.startswith("Band 4:"):
-            current_band = 0
-            continue
-        m = freq_re.match(stripped)
-        if m and current_band in (1, 2):
-            freq = int(m.group(1))
-            chan = int(m.group(2))
-            flags = m.group(3)
-            if current_band == 1:
-                band1_freqs.append((freq, chan, flags))
-            else:
-                band2_freqs.append((freq, chan, flags))
+    parsed = _parse_iw_list(iw_text)
+    band1_freqs = parsed["band1"]
+    band2_freqs = parsed["band2"]
+    supported_modes: set[str] = parsed["supportedModes"]
+    combinations: list[dict[str, Any]] = parsed["combinations"]
 
     def _pick_usable(entries: list[tuple[int, int, str]], prefer_chan: int) -> tuple[int, int] | None:
         usable = [
@@ -248,6 +328,13 @@ def probe_capabilities(default_max_clients: int = 8) -> dict[str, Any]:
             "channel": None,
             "reason": "5 GHz hotspot unavailable: all channels are marked 'no IR' by firmware regulatory policy.",
         }
+    elif band2_freqs and any("no IR" in fl for _, _, fl in band2_freqs):
+        band5_cap = {
+            "available": False,
+            "frequency": None,
+            "channel": None,
+            "reason": "5 GHz hotspot unavailable: channels are marked 'no IR' by firmware regulatory policy.",
+        }
     else:
         band5_cap = {
             "available": False,
@@ -256,11 +343,25 @@ def probe_capabilities(default_max_clients: int = 8) -> dict[str, Any]:
             "reason": "5 GHz hotspot unavailable on this wireless adapter.",
         }
 
+    combo_types = set().union(*(c["types"] for c in combinations)) if combinations else set()
+    has_p2p_go = ("P2P-GO" in supported_modes) or ("P2P-GO" in combo_types)
+    has_ap = ("AP" in supported_modes) or ("AP" in combo_types)
+    hostapd_available = shutil.which("hostapd") is not None
+
+    if combinations:
+        concurrent_p2p_ok = any("managed" in c["types"] and "P2P-GO" in c["types"] for c in combinations)
+    else:
+        concurrent_p2p_ok = has_p2p_go
+
     modes: list[str] = []
-    if "P2P-GO" in iw_text:
-        modes.append("p2p-go")
-    if not concurrent_required and "* AP\n" in iw_text:
-        modes.append("ap")
+    if concurrent_required:
+        if has_p2p_go and concurrent_p2p_ok:
+            modes.append("p2p-go")
+    else:
+        if has_ap and hostapd_available:
+            modes.append("ap")
+        if has_p2p_go:
+            modes.append("p2p-go")
 
     supported = bool(modes) and band24_cap["available"]
 
@@ -284,6 +385,85 @@ def probe_capabilities(default_max_clients: int = 8) -> dict[str, Any]:
         },
         "maxClientsRange": {"min": 1, "max": 16, "default": default_max_clients},
     }
+
+
+def select_mode(caps: dict[str, Any], requested_mode: str | None = None) -> str:
+    modes: list[str] = list(caps.get("modes") or [])
+    concurrent = bool((caps.get("uplink") or {}).get("concurrentRequired"))
+    if requested_mode is not None:
+        if requested_mode not in VALID_MODES:
+            raise HotspotError(f"Invalid hotspot mode: {requested_mode!r}.")
+        if requested_mode not in modes:
+            avail = ", ".join(modes) if modes else "none"
+            raise HotspotError(f"Mode '{requested_mode}' is unavailable (available: {avail}).")
+        return requested_mode
+    if not modes:
+        raise HotspotError("No supported wireless hotspot mode available on this adapter.")
+    if concurrent:
+        if "p2p-go" in modes:
+            return "p2p-go"
+        raise HotspotError("Concurrent Wi-Fi hotspot requires P2P-GO, which is unavailable on this adapter.")
+    return "ap" if "ap" in modes else modes[0]
+
+
+def _build_hostapd_config(cfg: dict[str, Any], ap_iface: str, channel: int) -> str:
+    hw_mode = "a" if cfg["band"] == "5ghz" else "g"
+    lines = [
+        f"interface={ap_iface}",
+        "driver=nl80211",
+        f"ssid={cfg['ssid']}",
+        f"hw_mode={hw_mode}",
+        f"channel={channel}",
+        "ieee80211n=1",
+        "wmm_enabled=1",
+        f"max_num_sta={cfg['maxClients']}",
+        "auth_algs=1",
+    ]
+    sec = cfg["security"]
+    if sec == "wpa2-psk":
+        lines.extend(
+            [
+                "wpa=2",
+                "wpa_key_mgmt=WPA-PSK",
+                "rsn_pairwise=CCMP",
+                f"wpa_passphrase={cfg['password']}",
+            ]
+        )
+    elif sec == "wpa2-wpa3-mixed":
+        lines.extend(
+            [
+                "wpa=2",
+                "wpa_key_mgmt=WPA-PSK SAE",
+                "rsn_pairwise=CCMP",
+                "ieee80211w=1",
+                f"wpa_passphrase={cfg['password']}",
+            ]
+        )
+    elif sec == "wpa3-sae":
+        lines.extend(
+            [
+                "wpa=2",
+                "wpa_key_mgmt=SAE",
+                "rsn_pairwise=CCMP",
+                "ieee80211w=2",
+                f"sae_password={cfg['password']}",
+            ]
+        )
+    return "\n".join(lines) + "\n"
+
+
+def _write_secret_file(path: Path, content: str) -> None:
+    if path.is_symlink():
+        raise HotspotError(f"Refusing to write symlink file: {path}")
+    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(content)
+            f.flush()
+    except Exception:
+        path.unlink(missing_ok=True)
+        raise
 
 
 def _find_p2p_parent_path(sta_iface: str | None) -> str:
@@ -366,7 +546,7 @@ class HotspotController:
             state=self.rt.state,
             config=cfg,
             mode=self.rt.mode,
-            interface=self.rt.go_iface,
+            interface=self.rt.ap_iface or self.rt.go_iface,
             uplink=self.rt.uplink,
             uplink_type=self.rt.uplink_type,
             gateway=self.gateway,
@@ -452,10 +632,29 @@ class HotspotController:
                 proc.stderr.close()
         (self.state_dir / "dnsmasq.pid").unlink(missing_ok=True)
 
-        # 2. Remove iptables chains
+        # 2. Stop hostapd and remove secret config
+        hproc = self.rt.hostapd_proc
+        self.rt.hostapd_proc = None
+        if hproc is not None:
+            if hproc.poll() is None:
+                hproc.terminate()
+                try:
+                    hproc.wait(timeout=4)
+                except subprocess.TimeoutExpired:
+                    hproc.kill()
+                    hproc.wait(timeout=2)
+            if hproc.stderr is not None:
+                hproc.stderr.close()
+        (self.state_dir / "hostapd.pid").unlink(missing_ok=True)
+        if self.rt.hostapd_conf_path is not None:
+            self.rt.hostapd_conf_path.unlink(missing_ok=True)
+            self.rt.hostapd_conf_path = None
+        (self.state_dir / "hostapd.conf").unlink(missing_ok=True)
+
+        # 3. Remove iptables chains
         self._cleanup_iptables()
 
-        # 3. Restore ip_forward
+        # 4. Restore ip_forward
         if self.rt.saved_ip_forward is not None:
             try:
                 self.ip_forward_path.write_text(f"{self.rt.saved_ip_forward}\n", encoding="utf-8")
@@ -463,9 +662,15 @@ class HotspotController:
                 pass
             self.rt.saved_ip_forward = None
 
-        # 4. Tear down P2P-GO interface (NEVER touch STA interface!)
-        go_iface = self.rt.go_iface
+        # 5. Tear down virtual AP interface (NEVER touch STA interface!)
+        ap_iface = self.rt.ap_iface
         sta_iface = self.rt.sta_iface
+        if ap_iface and ap_iface != sta_iface:
+            _run(["iw", "dev", ap_iface, "del"], check=False)
+        self.rt.ap_iface = None
+
+        # 6. Tear down P2P-GO interface (NEVER touch STA interface!)
+        go_iface = self.rt.go_iface
         go_obj = self.rt.go_obj_path
         if go_iface and go_iface != sta_iface and go_iface.startswith("p2p-"):
             if not go_obj:
@@ -481,7 +686,7 @@ class HotspotController:
         self.rt.go_iface = None
         self.rt.go_obj_path = None
 
-        # 5. Remove persistent group we created
+        # 7. Remove persistent group we created
         if self.rt.pg_path and self.rt.p2p_parent_path:
             _run(
                 [
@@ -503,7 +708,117 @@ class HotspotController:
         self.rt.uplink = None
         self.rt.uplink_type = None
 
-    def _start_locked(self, cfg: dict[str, Any]) -> dict[str, Any]:
+    def _start_p2p_go_locked(
+        self,
+        cfg: dict[str, Any],
+        before_ifaces: set[str],
+        sta_iface: str | None,
+        bssid: str | None,
+        freq: int,
+    ) -> str:
+        if not bssid:
+            raise HotspotError("Unable to determine wireless P2P device MAC address.")
+        parent_path = _find_p2p_parent_path(sta_iface)
+        self.rt.p2p_parent_path = parent_path
+
+        pg_args = _build_persistent_group_args(cfg, bssid)
+        pg_res = _busctl_json(
+            ["call", WPA_BUS, parent_path, WPA_P2P, "AddPersistentGroup", *pg_args],
+            check=True,
+        )
+        pg_path = pg_res.get("data") if isinstance(pg_res, dict) else None
+        if not pg_path:
+            raise HotspotError("wpa_supplicant AddPersistentGroup returned no object path.")
+        self.rt.pg_path = str(pg_path)
+
+        _run(
+            [
+                "busctl",
+                "call",
+                WPA_BUS,
+                parent_path,
+                WPA_P2P,
+                "GroupAdd",
+                "a{sv}",
+                "2",
+                "persistent_group_object",
+                "o",
+                self.rt.pg_path,
+                "frequency",
+                "i",
+                str(freq),
+            ],
+            check=True,
+        )
+
+        go_iface = None
+        deadline = time.time() + 10.0
+        while time.time() < deadline:
+            devs_now = _parse_iw_dev()
+            for d in devs_now:
+                name = d.get("ifname", "")
+                if name and name not in before_ifaces and d.get("type") == "P2P-GO":
+                    go_iface = name
+                    break
+            if go_iface:
+                break
+            time.sleep(0.1)
+
+        if not go_iface:
+            raise HotspotError("Timed out waiting for P2P-GO virtual interface.")
+        self.rt.go_iface = go_iface
+        self.rt.mode = "p2p-go"
+        self.rt.frequency = freq
+
+        go_res = _busctl_json(
+            ["call", WPA_BUS, WPA_ROOT, WPA_BUS, "GetInterface", "s", go_iface],
+            check=False,
+        )
+        if isinstance(go_res, dict) and go_res.get("data"):
+            self.rt.go_obj_path = str(go_res["data"])
+        return go_iface
+
+    def _start_hostapd_locked(
+        self,
+        cfg: dict[str, Any],
+        sta_iface: str | None,
+        freq: int,
+        channel: int,
+    ) -> str:
+        if not sta_iface:
+            raise HotspotError("No wireless interface available to create classic AP.")
+        ap_iface = f"ap-{sta_iface}"[:15]
+        _run(["iw", "dev", sta_iface, "interface", "add", ap_iface, "type", "__ap"], check=True)
+        self.rt.ap_iface = ap_iface
+        self.rt.mode = "ap"
+        self.rt.frequency = freq
+
+        if shutil.which("nmcli"):
+            _run(["nmcli", "device", "set", ap_iface, "managed", "no"], check=False)
+
+        conf_path = self.state_dir / "hostapd.conf"
+        pid_file = self.state_dir / "hostapd.pid"
+        _write_secret_file(conf_path, _build_hostapd_config(cfg, ap_iface, channel))
+        self.rt.hostapd_conf_path = conf_path
+
+        try:
+            proc = subprocess.Popen(
+                ["hostapd", "-P", str(pid_file), str(conf_path)],
+                shell=False,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+        except OSError as exc:
+            raise HotspotError(f"Failed to execute hostapd: {exc}") from exc
+        self.rt.hostapd_proc = proc
+        time.sleep(0.2)
+        if proc.poll() is not None:
+            err_txt = (proc.stderr.read() if proc.stderr else "").strip()
+            raise HotspotError(f"hostapd failed to start: {err_txt or f'exit {proc.returncode}'}")
+        return ap_iface
+
+    def _start_locked(self, cfg: dict[str, Any], requested_mode: str | None = None) -> dict[str, Any]:
         if self.rt.state == "on":
             return {"ok": True, "status": self._status_dict(cfg)}
 
@@ -518,12 +833,13 @@ class HotspotController:
                 reason = band_info["reason"] if band_info else f"Band {cfg['band']} unavailable."
                 raise HotspotError(reason)
             freq = int(band_info["frequency"])
+            channel = int(band_info["channel"])
+
+            mode = select_mode(caps, requested_mode)
 
             devs_before = _parse_iw_dev()
             before_ifaces = {d["ifname"] for d in devs_before if d.get("ifname")}
             sta_iface, bssid = _find_sta_and_p2p_mac(devs_before)
-            if not bssid:
-                raise HotspotError("Unable to determine wireless P2P device MAC address.")
             self.rt.sta_iface = sta_iface
 
             uplink, uplink_type = detect_uplink(sta_iface)
@@ -532,71 +848,16 @@ class HotspotController:
             self.rt.uplink = uplink
             self.rt.uplink_type = uplink_type
 
-            parent_path = _find_p2p_parent_path(sta_iface)
-            self.rt.p2p_parent_path = parent_path
+            if mode == "ap":
+                ap_iface = self._start_hostapd_locked(cfg, sta_iface, freq, channel)
+            else:
+                ap_iface = self._start_p2p_go_locked(cfg, before_ifaces, sta_iface, bssid, freq)
+                if shutil.which("nmcli"):
+                    _run(["nmcli", "device", "set", ap_iface, "managed", "no"], check=False)
 
-            pg_args = _build_persistent_group_args(cfg, bssid)
-            pg_res = _busctl_json(
-                ["call", WPA_BUS, parent_path, WPA_P2P, "AddPersistentGroup", *pg_args],
-                check=True,
-            )
-            pg_path = pg_res.get("data") if isinstance(pg_res, dict) else None
-            if not pg_path:
-                raise HotspotError("wpa_supplicant AddPersistentGroup returned no object path.")
-            self.rt.pg_path = str(pg_path)
-
-            _run(
-                [
-                    "busctl",
-                    "call",
-                    WPA_BUS,
-                    parent_path,
-                    WPA_P2P,
-                    "GroupAdd",
-                    "a{sv}",
-                    "2",
-                    "persistent_group_object",
-                    "o",
-                    self.rt.pg_path,
-                    "frequency",
-                    "i",
-                    str(freq),
-                ],
-                check=True,
-            )
-
-            go_iface = None
-            deadline = time.time() + 10.0
-            while time.time() < deadline:
-                devs_now = _parse_iw_dev()
-                for d in devs_now:
-                    name = d.get("ifname", "")
-                    if name and name not in before_ifaces and d.get("type") == "P2P-GO":
-                        go_iface = name
-                        break
-                if go_iface:
-                    break
-                time.sleep(0.1)
-
-            if not go_iface:
-                raise HotspotError("Timed out waiting for P2P-GO virtual interface.")
-            self.rt.go_iface = go_iface
-            self.rt.mode = "p2p-go"
-            self.rt.frequency = freq
-
-            go_res = _busctl_json(
-                ["call", WPA_BUS, WPA_ROOT, WPA_BUS, "GetInterface", "s", go_iface],
-                check=False,
-            )
-            if isinstance(go_res, dict) and go_res.get("data"):
-                self.rt.go_obj_path = str(go_res["data"])
-
-            if shutil.which("nmcli"):
-                _run(["nmcli", "device", "set", go_iface, "managed", "no"], check=False)
-
-            _run(["ip", "addr", "flush", "dev", go_iface], check=True)
-            _run(["ip", "addr", "add", f"{self.gateway}/24", "dev", go_iface], check=True)
-            _run(["ip", "link", "set", go_iface, "up"], check=True)
+            _run(["ip", "addr", "flush", "dev", ap_iface], check=True)
+            _run(["ip", "addr", "add", f"{self.gateway}/24", "dev", ap_iface], check=True)
+            _run(["ip", "link", "set", ap_iface, "up"], check=True)
 
             # Save & enable IPv4 forwarding
             try:
@@ -607,7 +868,7 @@ class HotspotController:
             self.ip_forward_path.write_text("1\n", encoding="utf-8")
 
             # Apply firewall + NAT rules
-            self._apply_iptables(go_iface, uplink)
+            self._apply_iptables(ap_iface, uplink)
 
             # Start isolated dnsmasq
             lease_file = self.state_dir / "dnsmasq.leases"
@@ -620,7 +881,7 @@ class HotspotController:
                 "--keep-in-foreground",
                 "--conf-file=/dev/null",
                 "--user=root",
-                f"--interface={go_iface}",
+                f"--interface={ap_iface}",
                 "--bind-dynamic",
                 "--except-interface=lo",
                 f"--listen-address={self.gateway}",
@@ -662,6 +923,10 @@ class HotspotController:
         if action not in ("start", "stop", "toggle", "status", "capabilities"):
             return {"ok": False, "error": f"Unknown action: {action!r}"}
 
+        requested_mode = req.get("mode")
+        if requested_mode is not None and requested_mode not in VALID_MODES:
+            return {"ok": False, "error": f"Invalid mode: {requested_mode!r}", "status": self._status_dict()}
+
         with self.lock:
             if action == "capabilities":
                 return {"ok": True, "capabilities": probe_capabilities(self.default_max_clients)}
@@ -692,12 +957,12 @@ class HotspotController:
                     return {"ok": True, "status": self._status_dict(cfg_override)}
                 if cfg_override is None:
                     return {"ok": False, "error": "Missing config for start/toggle."}
-                return self._start_locked(cfg_override)
+                return self._start_locked(cfg_override, requested_mode)
 
             # action == "start"
             if cfg_override is None:
                 return {"ok": False, "error": "Missing config for start."}
-            return self._start_locked(cfg_override)
+            return self._start_locked(cfg_override, requested_mode)
 
     def shutdown(self) -> None:
         with self.lock:
