@@ -242,16 +242,14 @@ QtObject {
     return true
   }
 
+  signal configApplied()
+
   function generateQr(ssidOverride, passwordOverride, securityOverride) {
     const ssidVal = ssidOverride !== undefined ? String(ssidOverride) : (root.configSsid || root.ssid)
     const secVal = securityOverride !== undefined ? String(securityOverride) : (root.configSecurity || root.security || "wpa2-psk")
     const pwVal = passwordOverride !== undefined ? String(passwordOverride) : root.configPassword
     if (!ssidVal) {
       root.qrError = "SSID is required for QR code."
-      return false
-    }
-    if (String(secVal).toLowerCase() === "open") {
-      root.qrError = "QR password share is disabled for Open networks."
       return false
     }
     const payload = HotspotHelpers.formatWifiQrPayload(ssidVal, pwVal, secVal)
@@ -305,6 +303,7 @@ QtObject {
   function copyPassword(value) {
     const str = String(value !== undefined ? value : root.configPassword)
     if (!str) return false
+    if (_copyProc.running) _copyProc.running = false
     root._copyPayload = str + "\n"
     _copyProc.command = ["sh", "-c", "IFS= read -r v; printf '%s' \"$v\" | wl-copy", "nixos-hotspot-copy"]
     _copyProc.running = true
@@ -390,6 +389,7 @@ QtObject {
         }
         root.configLoaded = true
         root.configError = ""
+        root.configApplied()
       } else {
         root.configError = err !== ""
           ? err

@@ -32,7 +32,7 @@ FlyoutMenu {
   }
 
   function _toggleQr() {
-    if (root.draftSecurity === "open") return
+    if (!root.draftSsid) return
     if (root.qrCardOpen) {
       root.qrCardOpen = false
       HotspotService.clearQr()
@@ -67,8 +67,19 @@ FlyoutMenu {
   Connections {
     target: HotspotService
     function onConfigLoadedChanged() {
-      if (HotspotService.configLoaded) {
+      if (HotspotService.configLoaded && !HotspotService.configApplying) {
         root._syncDraftFromService()
+      }
+    }
+    function onConfigApplied() {
+      if (root.isOpen) {
+        root._syncDraftFromService()
+      }
+    }
+    function onAvailableChanged() {
+      if (root.isOpen && HotspotService.available && !HotspotService.configLoaded && !HotspotService.configApplying) {
+        HotspotService.refresh()
+        HotspotService.loadConfig()
       }
     }
   }
@@ -77,11 +88,13 @@ FlyoutMenu {
     root.passwordRevealed = false
     root.qrCardOpen = false
     root.localError = ""
+    // Always re-probe capabilities so uplink/band switches reflect immediately.
+    HotspotService.refreshCapabilities()
     if (HotspotService.available) {
       HotspotService.refresh()
-      HotspotService.loadConfig()
-    } else if (!HotspotService.probed) {
-      HotspotService.refreshCapabilities()
+      if (!HotspotService.configApplying) {
+        HotspotService.loadConfig()
+      }
     }
   }
 
@@ -771,7 +784,7 @@ FlyoutMenu {
             }
 
             IconButton {
-              enabled: root.draftSecurity !== "open" && root.draftPassword !== ""
+              enabled: root.draftSsid !== "" && (root.draftSecurity === "open" || root.draftPassword !== "")
               Layout.preferredWidth: 30
               Layout.preferredHeight: 30
               horizontalPadding: 0
@@ -787,7 +800,7 @@ FlyoutMenu {
           Text {
             visible: root.draftSecurity === "open"
             width: parent.width
-            text: "Open networks do not use a password or QR password share."
+            text: "Open networks do not use a password."
             textFormat: Text.PlainText
             wrapMode: Text.Wrap
             color: Theme.fgSurfaceVariant
@@ -798,7 +811,7 @@ FlyoutMenu {
 
         // QR share display
         Rectangle {
-          visible: root.qrCardOpen && root.draftSecurity !== "open"
+          visible: root.qrCardOpen
           width: parent.width
           implicitHeight: hotspotQrCol.implicitHeight + 20
           radius: Style.roundingSm

@@ -124,6 +124,8 @@ assert.equal(hs.formatBandLabel("", -1), "--")
 assert.equal(hs.formatUplinkLabel("wlp0s20f3", "wifi"), "Wi-Fi (wlp0s20f3)")
 assert.equal(hs.formatUplinkLabel("enp0s31f6", "ethernet"), "Ethernet (enp0s31f6)")
 assert.equal(hs.formatUplinkLabel("CloudflareWARP", "warp"), "WARP (CloudflareWARP)")
+assert.equal(hs.formatUplinkLabel("CloudflareWARP", "vpn"), "WARP (CloudflareWARP)")
+assert.equal(hs.formatUplinkLabel("wg0", "vpn"), "VPN (wg0)")
 assert.equal(hs.formatUplinkLabel("", ""), "None")
 
 // ------------------------------------------------ #60 & #61 helper contracts

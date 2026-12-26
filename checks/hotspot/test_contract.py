@@ -1296,6 +1296,7 @@ Station aa:bb:cc:dd:ee:01 (on p2p-wlp0s20-0)
         st = json.loads(r_apply.stdout)
         self.assertEqual(st["state"], "on")
         self.assertIs(st["active"], True)
+        self.assertIsNone(st["error"])
         self.assertEqual(st["ssid"], orig_cfg["ssid"])
         self.assertTrue((self.stub_state / "go_active").exists())
         self.assertFalse((self.stub_state / "sta_disconnected").exists())
@@ -1303,6 +1304,39 @@ Station aa:bb:cc:dd:ee:01 (on p2p-wlp0s20-0)
             json.loads((self.xdg_state / "nixos" / "hotspot.json").read_text(encoding="utf-8")),
             orig_cfg,
         )
+
+    def test_stop_clears_stale_dnsmasq_leases_and_logs(self):
+        self.start_daemon()
+        r_start = self.run_cli("start")
+        self.assertEqual(r_start.returncode, 0, r_start.stderr)
+        lease_file = self.run_dir / "dnsmasq.leases"
+        lease_file.write_text("1735260000 aa:bb:cc:dd:ee:01 10.42.0.10 phone *\n", encoding="utf-8")
+        self.assertTrue((self.run_dir / "dnsmasq.log").exists())
+
+        r_stop = self.run_cli("stop")
+        self.assertEqual(r_stop.returncode, 0, r_stop.stderr)
+        self.assertFalse(lease_file.exists())
+        self.assertFalse((self.run_dir / "dnsmasq.log").exists())
+
+    def test_mid_session_dnsmasq_crash_transitions_to_error(self):
+        self.start_daemon()
+        r_start = self.run_cli("start")
+        self.assertEqual(r_start.returncode, 0, r_start.stderr)
+        pid_file = self.run_dir / "dnsmasq.pid"
+        dm_pid = int(pid_file.read_text(encoding="utf-8").strip())
+        os.kill(dm_pid, signal.SIGKILL)
+        deadline = time.time() + 3.0
+        st = {}
+        while time.time() < deadline:
+            r_status = self.run_cli("status")
+            self.assertEqual(r_status.returncode, 0, r_status.stderr)
+            st = json.loads(r_status.stdout)
+            if st["state"] == "error":
+                break
+            time.sleep(0.1)
+        self.assertEqual(st.get("state"), "error")
+        self.assertIn("dnsmasq exited unexpectedly", st.get("error") or "")
+        self.assertFalse((self.stub_state / "go_active").exists())
 
 
 if __name__ == "__main__":

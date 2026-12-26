@@ -180,6 +180,7 @@ function formatUplinkLabel(uplink, uplinkType) {
   if (kind === "wifi") prefix = "Wi-Fi"
   else if (kind === "ethernet") prefix = "Ethernet"
   else if (kind === "warp") prefix = "WARP"
+  else if (kind === "vpn") prefix = iface.toLowerCase().indexOf("warp") >= 0 ? "WARP" : "VPN"
   else if (kind) prefix = kind
   if (prefix && iface) return prefix + " (" + iface + ")"
   return prefix || iface

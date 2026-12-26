@@ -629,12 +629,43 @@ class HotspotController:
         leases = parse_dnsmasq_leases(lease_text)
         return merge_clients(station_macs, leases)
 
+    def _open_log_file(self, name: str):
+        path = self.state_dir / name
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        return os.fdopen(fd, "w", encoding="utf-8"), path
+
+    @staticmethod
+    def _read_log_tail(path: Path, max_bytes: int = 4096) -> str:
+        try:
+            if not path.is_file():
+                return ""
+            data = path.read_bytes()
+            return data[-max_bytes:].decode("utf-8", errors="replace").strip()
+        except OSError:
+            return ""
+
     def _refresh_clients_and_idle_locked(self) -> bool:
         if self.rt.state != "on":
             self.rt.clients = []
             self.rt.idle_since = None
             self.rt.idle_seconds_remaining = None
             return False
+
+        # Detect unexpected mid-session child exit instead of silently staying "on"
+        for label, proc, log_name in (
+            ("dnsmasq", self.rt.dnsmasq_proc, "dnsmasq.log"),
+            ("hostapd", self.rt.hostapd_proc, "hostapd.log"),
+        ):
+            if proc is not None and proc.poll() is not None:
+                detail = self._read_log_tail(self.state_dir / log_name) or f"exit {proc.returncode}"
+                self._teardown_locked()
+                self.rt.state = "error"
+                self.rt.error = f"{label} exited unexpectedly: {detail}"
+                self.rt.clients = []
+                self.rt.idle_since = None
+                self.rt.idle_seconds_remaining = None
+                return False
 
         clients = self._read_clients_locked()
         self.rt.clients = clients
@@ -784,6 +815,8 @@ class HotspotController:
             if proc.stderr is not None:
                 proc.stderr.close()
         (self.state_dir / "dnsmasq.pid").unlink(missing_ok=True)
+        (self.state_dir / "dnsmasq.log").unlink(missing_ok=True)
+        self.lease_file.unlink(missing_ok=True)
 
         # 2. Stop hostapd and remove secret config
         hproc = self.rt.hostapd_proc
@@ -799,6 +832,7 @@ class HotspotController:
             if hproc.stderr is not None:
                 hproc.stderr.close()
         (self.state_dir / "hostapd.pid").unlink(missing_ok=True)
+        (self.state_dir / "hostapd.log").unlink(missing_ok=True)
         if self.rt.hostapd_conf_path is not None:
             self.rt.hostapd_conf_path.unlink(missing_ok=True)
             self.rt.hostapd_conf_path = None
@@ -957,20 +991,24 @@ class HotspotController:
         _write_secret_file(conf_path, _build_hostapd_config(cfg, ap_iface, channel))
         self.rt.hostapd_conf_path = conf_path
 
+        hlog_file, hlog_path = self._open_log_file("hostapd.log")
         try:
             proc = subprocess.Popen(
                 ["hostapd", "-P", str(pid_file), str(conf_path)],
                 shell=False,
                 stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
-                text=True,
+                stderr=hlog_file,
             )
         except OSError as exc:
+            hlog_file.close()
             raise HotspotError(f"Failed to execute hostapd: {exc}") from exc
+        finally:
+            if not hlog_file.closed:
+                hlog_file.close()
         self.rt.hostapd_proc = proc
         time.sleep(0.2)
         if proc.poll() is not None:
-            err_txt = (proc.stderr.read() if proc.stderr else "").strip()
+            err_txt = self._read_log_tail(hlog_path)
             raise HotspotError(f"hostapd failed to start: {err_txt or f'exit {proc.returncode}'}")
         return ap_iface
 
@@ -1052,17 +1090,21 @@ class HotspotController:
                 "--domain=hotspot.local",
                 "--log-facility=-",
             ]
-            proc = subprocess.Popen(
-                dm_cmd,
-                shell=False,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
-                text=True,
-            )
+            dlog_file, dlog_path = self._open_log_file("dnsmasq.log")
+            try:
+                proc = subprocess.Popen(
+                    dm_cmd,
+                    shell=False,
+                    stdout=subprocess.DEVNULL,
+                    stderr=dlog_file,
+                )
+            finally:
+                if not dlog_file.closed:
+                    dlog_file.close()
             self.rt.dnsmasq_proc = proc
             time.sleep(0.2)
             if proc.poll() is not None:
-                err_txt = (proc.stderr.read() if proc.stderr else "").strip()
+                err_txt = self._read_log_tail(dlog_path)
                 raise HotspotError(f"dnsmasq failed to start: {err_txt or f'exit {proc.returncode}'}")
 
             self.rt.state = "on"
@@ -1188,7 +1230,8 @@ class HotspotController:
                     if prev_cfg:
                         rollback_res = self._start_locked(prev_cfg, prev_mode)
                         if rollback_res.get("ok"):
-                            self.rt.error = err_msg
+                            # Keep rolled-back active status healthy (error returned in apply response)
+                            self.rt.error = None
                             return {
                                 "ok": False,
                                 "error": err_msg,
