@@ -21,6 +21,7 @@ ShellRoot {
     void NotificationService.historyCount
     void AudioService.volumePercent
     void NetworkService.wifiConnected
+    void HotspotService.available
     void SystemStatsService.recording
     void OsdService.active
     void LauncherService.ready
@@ -217,6 +218,18 @@ ShellRoot {
       active: Quickshell.screens.length > 0
       Component.onCompleted: {
         if (active) setSource("modules/menus/TodoMenu.qml", { screen: modelData })
+      }
+    }
+  }
+
+  Variants {
+    model: Quickshell.screens
+
+    delegate: Loader {
+      required property var modelData
+      active: Quickshell.screens.length > 0
+      Component.onCompleted: {
+        if (active) setSource("modules/menus/HotspotMenu.qml", { screen: modelData })
       }
     }
   }
