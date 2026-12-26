@@ -918,9 +918,28 @@ class HotspotController:
             self.rt.error = str(exc)
             return {"ok": False, "error": str(exc), "status": self._status_dict(cfg)}
 
+    def _validate_capabilities_for_config(self, cfg: dict[str, Any]) -> None:
+        caps = probe_capabilities(self.default_max_clients)
+        band_info = (caps.get("bands") or {}).get(cfg["band"])
+        if not band_info or not band_info.get("available"):
+            reason = (
+                band_info.get("reason")
+                if band_info and band_info.get("reason")
+                else f"Band {cfg['band']} unavailable."
+            )
+            raise HotspotError(reason)
+        sec_info = (caps.get("security") or {}).get(cfg["security"])
+        if sec_info is not None and not sec_info.get("available", True):
+            reason = (
+                sec_info.get("reason")
+                if sec_info.get("reason")
+                else f"Security mode '{cfg['security']}' unavailable."
+            )
+            raise HotspotError(reason)
+
     def handle_request(self, req: dict[str, Any]) -> dict[str, Any]:
         action = req.get("action")
-        if action not in ("start", "stop", "toggle", "status", "capabilities"):
+        if action not in ("start", "stop", "toggle", "status", "capabilities", "apply"):
             return {"ok": False, "error": f"Unknown action: {action!r}"}
 
         requested_mode = req.get("mode")
@@ -939,6 +958,44 @@ class HotspotController:
                     return {"ok": False, "error": str(exc), "status": self._status_dict()}
 
             if action == "status":
+                return {"ok": True, "status": self._status_dict(cfg_override)}
+
+            if action == "apply":
+                if cfg_override is None:
+                    return {"ok": False, "error": "Missing config for apply.", "status": self._status_dict()}
+                try:
+                    self._validate_capabilities_for_config(cfg_override)
+                except HotspotError as exc:
+                    return {"ok": False, "error": str(exc), "status": self._status_dict()}
+
+                if self.rt.state == "on":
+                    prev_cfg = dict(self.rt.config)
+                    prev_mode = self.rt.mode
+                    self.rt.state = "stopping"
+                    self._teardown_locked()
+                    self.rt.state = "off"
+                    start_res = self._start_locked(cfg_override, requested_mode)
+                    if start_res.get("ok"):
+                        return start_res
+                    err_msg = str(start_res.get("error") or "Failed to apply hotspot configuration.")
+                    if prev_cfg:
+                        rollback_res = self._start_locked(prev_cfg, prev_mode)
+                        if rollback_res.get("ok"):
+                            self.rt.error = err_msg
+                            return {
+                                "ok": False,
+                                "error": err_msg,
+                                "rolledBack": True,
+                                "status": self._status_dict(),
+                            }
+                    return {
+                        "ok": False,
+                        "error": err_msg,
+                        "rolledBack": False,
+                        "status": self._status_dict(prev_cfg),
+                    }
+
+                self.rt.config = cfg_override
                 return {"ok": True, "status": self._status_dict(cfg_override)}
 
             if action == "stop":

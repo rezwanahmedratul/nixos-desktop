@@ -11,6 +11,7 @@ QtObject {
     const envBin = String(Quickshell.env("NIXOS_HOTSPOT_BIN") || "").trim()
     return envBin !== "" ? envBin : "nixos-hotspot"
   }
+  readonly property string qrencodeBin: Quickshell.env("NIXOS_QRENCODE_BIN") || "qrencode"
 
   property bool probed: false
   property bool available: false
@@ -40,6 +41,34 @@ QtObject {
   property bool _actionInFlight: false
   property string _pendingAction: ""
 
+  // Editable config state (loaded only while HotspotMenu is open; password cleared on close)
+  property string configSsid: ""
+  property string configSecurity: "wpa2-psk"
+  property string configPassword: ""
+  property string configBand: "2.4ghz"
+  property int configMaxClients: 8
+  property bool configLoaded: false
+  property bool configLoading: false
+  property bool configApplying: false
+  property string configError: ""
+  property string _applyPayload: ""
+  property bool _configCancelled: false
+  property var _pendingConfig: null
+
+  // Hotspot QR share state (temp PNG deleted on hide/close)
+  property string qrImagePath: ""
+  property string qrError: ""
+  property bool qrGenerating: false
+  property int _qrGen: 0
+  property bool _qrCancelled: false
+  property string _qrPayload: ""
+  property string _qrTargetPath: ""
+  property int _qrTargetGen: -1
+
+  // Clipboard feedback
+  property string copiedField: ""
+  property string _copyPayload: ""
+
   readonly property bool busy: _actionInFlight || state === "starting" || state === "stopping"
   readonly property string statusText: HotspotHelpers.statusLabel(state, error)
   readonly property string clientCountLabel: HotspotHelpers.clientCountLabel(clientCount, maxClients)
@@ -61,6 +90,18 @@ QtObject {
 
   function formatClientLabel(client) {
     return HotspotHelpers.formatClientLabel(client)
+  }
+
+  function encryptionOptions() {
+    return HotspotHelpers.encryptionOptions(capabilities)
+  }
+
+  function maxClientsRange() {
+    return HotspotHelpers.maxClientsRange(capabilities)
+  }
+
+  function validateConfig(raw) {
+    return HotspotHelpers.validateConfig(raw, capabilities)
   }
 
   function _applyStatus(raw) {
@@ -139,6 +180,127 @@ QtObject {
   function stop() { return _runAction("stop") }
   function toggle() { return _runAction("toggle") }
 
+  function loadConfig() {
+    if (!root.available || _configProc.running) return false
+    root._configCancelled = false
+    root.configLoading = true
+    root.configError = ""
+    _configProc.command = [root.hotspotBin, "get-config"]
+    _configProc.running = true
+    return true
+  }
+
+  function clearSensitiveState() {
+    if (_configProc.running) {
+      root._configCancelled = true
+      _configProc.running = false
+    }
+    root.configPassword = ""
+    root.configLoaded = false
+    root.configLoading = false
+    root.configError = ""
+    root.copiedField = ""
+    root._copyPayload = ""
+    root.clearQr()
+  }
+
+  function applyConfig(partial) {
+    if (!root.available || root.configApplying) return false
+    const sec = partial && partial.security !== undefined ? String(partial.security) : root.configSecurity
+    const merged = {
+      ssid: partial && partial.ssid !== undefined ? String(partial.ssid) : root.configSsid,
+      security: sec,
+      password: sec === "open"
+        ? ""
+        : (partial && partial.password !== undefined ? String(partial.password) : root.configPassword),
+      band: partial && partial.band !== undefined ? String(partial.band) : root.configBand,
+      maxClients: partial && partial.maxClients !== undefined ? Number(partial.maxClients) : root.configMaxClients
+    }
+    const checked = HotspotHelpers.validateConfig(merged, root.capabilities)
+    if (!checked.valid) {
+      root.configError = checked.error
+      return false
+    }
+    root.configError = ""
+    root.configApplying = true
+    root._pendingConfig = checked.config
+    root._applyPayload = JSON.stringify(checked.config) + "\n"
+    _applyProc.command = [root.hotspotBin, "apply"]
+    _applyProc.running = true
+    return true
+  }
+
+  function generateQr(ssidOverride, passwordOverride, securityOverride) {
+    const ssidVal = ssidOverride !== undefined ? String(ssidOverride) : (root.configSsid || root.ssid)
+    const secVal = securityOverride !== undefined ? String(securityOverride) : (root.configSecurity || root.security || "wpa2-psk")
+    const pwVal = passwordOverride !== undefined ? String(passwordOverride) : root.configPassword
+    if (!ssidVal) {
+      root.qrError = "SSID is required for QR code."
+      return false
+    }
+    if (String(secVal).toLowerCase() === "open") {
+      root.qrError = "QR password share is disabled for Open networks."
+      return false
+    }
+    const payload = HotspotHelpers.formatWifiQrPayload(ssidVal, pwVal, secVal)
+    if (!payload) {
+      root.qrError = "Unable to build QR payload."
+      return false
+    }
+    root._qrGen += 1
+    const gen = root._qrGen
+    const oldPath = root.qrImagePath
+    if (oldPath) {
+      root.qrImagePath = ""
+      Quickshell.execDetached(["rm", "-f", oldPath])
+    }
+    const baseDir = Quickshell.env("XDG_RUNTIME_DIR") || "/tmp"
+    const outPath = baseDir + "/nixos-hotspot-qr-" + gen + "-" + Math.floor(Math.random() * 1000000) + ".png"
+    root._qrCancelled = false
+    root.qrError = ""
+    root.qrGenerating = true
+    root._qrPayload = payload
+    root._qrTargetPath = outPath
+    root._qrTargetGen = gen
+    _qrProc.command = [
+      "sh", "-c",
+      "umask 077; bin=\"$1\"; out=\"$2\"; "
+      + "command -v \"$bin\" >/dev/null 2>&1 || exit 127; "
+      + "IFS= read -r payload || exit 1; "
+      + "printf '%s' \"$payload\" | \"$bin\" -t PNG -l M -s 8 -m 2 -o \"$out\"",
+      "nixos-hotspot-qr", root.qrencodeBin, outPath
+    ]
+    _qrProc.running = true
+    return true
+  }
+
+  function clearQr() {
+    root._qrGen += 1
+    if (_qrProc.running) {
+      root._qrCancelled = true
+      _qrProc.running = false
+    }
+    const oldPath = root.qrImagePath
+    root.qrImagePath = ""
+    root.qrError = ""
+    root.qrGenerating = false
+    root._qrPayload = ""
+    if (oldPath) {
+      Quickshell.execDetached(["rm", "-f", oldPath])
+    }
+  }
+
+  function copyPassword(value) {
+    const str = String(value !== undefined ? value : root.configPassword)
+    if (!str) return false
+    root._copyPayload = str + "\n"
+    _copyProc.command = ["sh", "-c", "IFS= read -r v; printf '%s' \"$v\" | wl-copy", "nixos-hotspot-copy"]
+    _copyProc.running = true
+    root.copiedField = "pw"
+    _copiedResetTimer.restart()
+    return true
+  }
+
   readonly property bool _shouldPoll: root.available
     && (ShellState.hotspotMenuOpen || ShellState.controlCenterOpen || root.active || root.busy)
 
@@ -147,6 +309,117 @@ QtObject {
     repeat: true
     running: root._shouldPoll
     onTriggered: root.refresh()
+  }
+
+  readonly property Timer _copiedResetTimer: Timer {
+    interval: 1600
+    onTriggered: root.copiedField = ""
+  }
+
+  readonly property Connections _menuWatcher: Connections {
+    target: ShellState
+    function onHotspotMenuOpenChanged() {
+      if (!ShellState.hotspotMenuOpen) {
+        root.clearSensitiveState()
+      }
+    }
+  }
+
+  readonly property Process _configProc: Process {
+    stdout: StdioCollector { id: cfgOut }
+    stderr: StdioCollector { id: cfgErr }
+    onExited: function(exitCode) {
+      root.configLoading = false
+      if (root._configCancelled || !ShellState.hotspotMenuOpen) {
+        root._configCancelled = false
+        root.configPassword = ""
+        return
+      }
+      const out = String(cfgOut.text || "").trim()
+      const err = String(cfgErr.text || "").trim()
+      const parsed = exitCode === 0 ? HotspotHelpers.normalizeConfig(out) : null
+      if (!parsed) {
+        root.configError = err !== "" ? err : "Failed to load hotspot configuration."
+        return
+      }
+      root.configSsid = parsed.ssid
+      root.configSecurity = parsed.security
+      root.configPassword = parsed.password
+      root.configBand = parsed.band
+      root.configMaxClients = parsed.maxClients
+      root.configLoaded = true
+    }
+  }
+
+  readonly property Process _applyProc: Process {
+    stdinEnabled: true
+    stdout: StdioCollector { id: applyOut }
+    stderr: StdioCollector { id: applyErr }
+    onStarted: {
+      write(root._applyPayload)
+      root._applyPayload = ""
+    }
+    onExited: function(exitCode) {
+      root.configApplying = false
+      const pending = root._pendingConfig
+      root._pendingConfig = null
+      const out = String(applyOut.text || "").trim()
+      const err = String(applyErr.text || "").trim()
+      const parsed = root._applyStatus(out)
+      if (exitCode === 0 && pending) {
+        root.configSsid = pending.ssid
+        root.configSecurity = pending.security
+        root.configBand = pending.band
+        root.configMaxClients = pending.maxClients
+        if (ShellState.hotspotMenuOpen) {
+          root.configPassword = pending.password
+        } else {
+          root.configPassword = ""
+        }
+        root.configLoaded = true
+        root.configError = ""
+      } else {
+        root.configError = err !== ""
+          ? err
+          : ((parsed && root.error !== "") ? root.error : "Failed to apply hotspot settings.")
+      }
+      root.refresh()
+    }
+  }
+
+  readonly property Process _qrProc: Process {
+    stdinEnabled: true
+    onStarted: {
+      write(root._qrPayload + "\n")
+      root._qrPayload = ""
+    }
+    onExited: function(exitCode) {
+      const path = root._qrTargetPath
+      const gen = root._qrTargetGen
+      root._qrTargetPath = ""
+      if (root._qrCancelled || gen !== root._qrGen) {
+        root._qrCancelled = false
+        if (path) Quickshell.execDetached(["rm", "-f", path])
+        return
+      }
+      root.qrGenerating = false
+      if (exitCode === 0 && path) {
+        root.qrImagePath = path
+        root.qrError = ""
+      } else {
+        if (path) Quickshell.execDetached(["rm", "-f", path])
+        root.qrImagePath = ""
+        root.qrError = exitCode === 127 ? "qrencode unavailable" : "Failed to generate QR code"
+      }
+    }
+  }
+
+  readonly property Process _copyProc: Process {
+    stdinEnabled: true
+    onStarted: {
+      write(root._copyPayload)
+      root._copyPayload = ""
+    }
   }
 
   readonly property Process _capsProc: Process {
