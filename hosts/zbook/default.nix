@@ -23,6 +23,8 @@ in {
       keyMap = vars.consoleKeyMap;
     };
 
+    network.hotspot.enable = vars.hotspotEnable;
+
     git = {
       userName = vars.gitUsername;
       userEmail = vars.gitEmail;

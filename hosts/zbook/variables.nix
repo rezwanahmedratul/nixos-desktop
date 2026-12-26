@@ -173,6 +173,7 @@
   geminiCliEnable = false;
 
   # ── Services ────────────────────────────────────────────────────────────────
+  hotspotEnable = true;
   opensshEnable = false;
   cloudflareWarpEnable = true;
   omnirouteEnable = false;

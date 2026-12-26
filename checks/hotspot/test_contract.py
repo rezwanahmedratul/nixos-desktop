@@ -1,0 +1,668 @@
+import json
+import os
+import signal
+import socket
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+
+SRC_DIR = Path(os.environ["HOTSPOT_SRC"])
+sys.path.insert(0, str(SRC_DIR))
+
+
+IW_PHY_NO_IR = """\
+Wiphy phy0
+\tBand 1:
+\t\tFrequencies:
+\t\t\t* 2412.0 MHz [1] (22.0 dBm)
+\t\t\t* 2437.0 MHz [6] (22.0 dBm)
+\t\t\t* 2462.0 MHz [11] (22.0 dBm)
+\tBand 2:
+\t\tFrequencies:
+\t\t\t* 5180.0 MHz [36] (22.0 dBm) (no IR)
+\t\t\t* 5240.0 MHz [48] (22.0 dBm) (no IR)
+\t\t\t* 5260.0 MHz [52] (22.0 dBm) (no IR, radar detection)
+\tvalid interface combinations:
+\t\t * #{ managed } <= 1, #{ P2P-client, P2P-GO } <= 1, #{ P2P-device } <= 1,
+\t\t   total <= 3, #channels <= 2
+\t\t * #{ managed } <= 1, #{ AP, P2P-client, P2P-GO } <= 1, #{ P2P-device } <= 1,
+\t\t   total <= 3, #channels <= 1
+"""
+
+IW_DEV_STA_ONLY = """\
+phy#0
+\tUnnamed/non-netdev interface
+\t\twdev 0x17
+\t\taddr e4:c7:67:52:6a:7f
+\t\ttype P2P-device
+\tInterface wlp0s20f3
+\t\tifindex 2
+\t\twdev 0x1
+\t\taddr e4:c7:67:52:6a:7f
+\t\tssid Ratul 5G
+\t\ttype managed
+\t\tchannel 48 (5240 MHz), width: 160 MHz, center1: 5250 MHz
+"""
+
+IW_DEV_WITH_GO = IW_DEV_STA_ONLY + """\
+\tInterface p2p-wlp0s20-0
+\t\tifindex 5
+\t\twdev 0x18
+\t\taddr e6:c7:67:52:6a:7f
+\t\ttype P2P-GO
+\t\tchannel 6 (2437 MHz), width: 20 MHz, center1: 2437 MHz
+"""
+
+
+def make_stub_bin(stub_dir: Path, state_dir: Path) -> Path:
+    stub_dir.mkdir(parents=True, exist_ok=True)
+    log_file = state_dir / "commands.jsonl"
+    go_flag = state_dir / "go_active"
+
+    def write_stub(name: str, body: str) -> None:
+        p = stub_dir / name
+        p.write_text(f"#!{sys.executable}\n" + body, encoding="utf-8")
+        p.chmod(0o755)
+
+    common = f"""
+import json, os, sys
+from pathlib import Path
+STATE = Path({str(state_dir)!r})
+LOG = Path({str(log_file)!r})
+GO_FLAG = Path({str(go_flag)!r})
+def log(tool, args):
+    with LOG.open("a", encoding="utf-8") as f:
+        f.write(json.dumps({{"tool": tool, "args": args}}) + "\\n")
+"""
+
+    write_stub(
+        "busctl",
+        common
+        + """
+args = sys.argv[1:]
+log("busctl", args)
+fail_mode = os.environ.get("STUB_FAIL", "")
+if "get-property" in args:
+    prop = args[-1]
+    if prop == "Interfaces":
+        ifaces = ["/fi/w1/wpa_supplicant1/Interfaces/0"]
+        if GO_FLAG.exists():
+            ifaces.append("/fi/w1/wpa_supplicant1/Interfaces/9")
+        print(json.dumps({"type": "ao", "data": ifaces}))
+        sys.exit(0)
+    if prop == "Ifname":
+        obj = args[args.index("fi.w1.wpa_supplicant1") + 1]
+        name = "p2p-wlp0s20-0" if obj.endswith("/9") else "wlp0s20f3"
+        print(json.dumps({"type": "s", "data": name}))
+        sys.exit(0)
+    if prop == "P2PDeviceConfig":
+        print(json.dumps({"type": "a{sv}", "data": {}}))
+        sys.exit(0)
+if "call" in args:
+    if "GetInterface" in args:
+        ifname = args[-1]
+        if ifname == "p2p-wlp0s20-0" and GO_FLAG.exists():
+            print(json.dumps({"type": "o", "data": "/fi/w1/wpa_supplicant1/Interfaces/9"}))
+            sys.exit(0)
+        if ifname == "wlp0s20f3":
+            print(json.dumps({"type": "o", "data": "/fi/w1/wpa_supplicant1/Interfaces/0"}))
+            sys.exit(0)
+        print("Unknown interface", file=sys.stderr)
+        sys.exit(1)
+    if "AddPersistentGroup" in args:
+        if fail_mode == "add_persistent_group":
+            print("stub AddPersistentGroup failure", file=sys.stderr)
+            sys.exit(1)
+        print(json.dumps({"type": "o", "data": "/fi/w1/wpa_supplicant1/Interfaces/0/PersistentGroups/0"}))
+        sys.exit(0)
+    if "GroupAdd" in args:
+        if fail_mode == "group_add":
+            print("stub GroupAdd failure", file=sys.stderr)
+            sys.exit(1)
+        GO_FLAG.write_text("1", encoding="utf-8")
+        sys.exit(0)
+    if "RemovePersistentGroup" in args:
+        sys.exit(0)
+    if "Disconnect" in args:
+        obj = args[args.index("fi.w1.wpa_supplicant1") + 1]
+        if obj.endswith("/9"):
+            GO_FLAG.unlink(missing_ok=True)
+            sys.exit(0)
+        # Never allow disconnecting the STA interface!
+        (STATE / "sta_disconnected").write_text("1", encoding="utf-8")
+        print("FATAL: attempted Disconnect on STA interface!", file=sys.stderr)
+        sys.exit(99)
+    if "RemoveInterface" in args:
+        GO_FLAG.unlink(missing_ok=True)
+        sys.exit(0)
+sys.exit(0)
+""",
+    )
+
+    write_stub(
+        "iw",
+        common
+        + f"""
+args = sys.argv[1:]
+log("iw", args)
+if args == ["list"] or args == ["phy", "phy0", "info"]:
+    print({IW_PHY_NO_IR!r})
+    sys.exit(0)
+if args == ["dev"]:
+    print({IW_DEV_WITH_GO!r} if GO_FLAG.exists() else {IW_DEV_STA_ONLY!r})
+    sys.exit(0)
+sys.exit(0)
+""",
+    )
+
+    write_stub(
+        "ip",
+        common
+        + """
+args = sys.argv[1:]
+log("ip", args)
+uplink = os.environ.get("STUB_UPLINK", "wlp0s20f3")
+if args == ["-j", "route", "get", "1.1.1.1"]:
+    if uplink == "NONE":
+        print("Network is unreachable", file=sys.stderr)
+        sys.exit(2)
+    print(json.dumps([{"dst": "1.1.1.1", "dev": uplink, "prefsrc": "10.0.0.222"}]))
+    sys.exit(0)
+if args == ["-j", "route", "show", "default"]:
+    if uplink == "NONE":
+        print("[]")
+        sys.exit(0)
+    print(json.dumps([{"dst": "default", "dev": uplink, "gateway": "10.0.0.1"}]))
+    sys.exit(0)
+if args == ["-j", "link", "show"]:
+    print(json.dumps([
+        {"ifname": "lo", "link_type": "loopback"},
+        {"ifname": "wlp0s20f3", "link_type": "ether"},
+        {"ifname": "CloudflareWARP", "link_type": "none"},
+        {"ifname": "enp0s31f6", "link_type": "ether"},
+    ]))
+    sys.exit(0)
+sys.exit(0)
+""",
+    )
+
+    write_stub(
+        "iptables",
+        common
+        + """
+args = sys.argv[1:]
+log("iptables", args)
+if os.environ.get("STUB_FAIL") == "iptables" and "-A" in args:
+    print("stub iptables failure", file=sys.stderr)
+    sys.exit(1)
+chains_file = STATE / "iptables_chains.json"
+chains = json.loads(chains_file.read_text()) if chains_file.exists() else {}
+table = "filter"
+if len(args) >= 2 and args[0] == "-t":
+    table = args[1]
+    args = args[2:]
+if not args:
+    sys.exit(0)
+op = args[0]
+if op == "-N":
+    chains.setdefault(f"{table}:{args[1]}", [])
+elif op == "-F":
+    chains[f"{table}:{args[1]}"] = []
+elif op == "-X":
+    key = f"{table}:{args[1]}"
+    if key not in chains:
+        print("iptables: No chain/target/match by that name.", file=sys.stderr)
+        sys.exit(1)
+    del chains[key]
+elif op in ("-A", "-I"):
+    ch = args[1]
+    chains.setdefault(f"{table}:{ch}", []).append(args)
+elif op == "-D":
+    ch = args[1]
+    key = f"{table}:{ch}"
+    if key not in chains:
+        sys.exit(1)
+    chains[key] = [r for r in chains[key] if r[2:] != args[2:]]
+chains_file.write_text(json.dumps(chains))
+sys.exit(0)
+""",
+    )
+
+    write_stub(
+        "dnsmasq",
+        common
+        + """
+import signal, time
+args = sys.argv[1:]
+log("dnsmasq", args)
+if os.environ.get("STUB_FAIL") == "dnsmasq":
+    print("stub dnsmasq failed to bind", file=sys.stderr)
+    sys.exit(2)
+pid_file = None
+for a in args:
+    if a.startswith("--pid-file="):
+        pid_file = Path(a.split("=", 1)[1])
+if pid_file:
+    pid_file.parent.mkdir(parents=True, exist_ok=True)
+    pid_file.write_text(str(os.getpid()), encoding="utf-8")
+running = True
+def _stop(_sig, _frame):
+    global running
+    running = False
+signal.signal(signal.SIGTERM, _stop)
+signal.signal(signal.SIGINT, _stop)
+while running:
+    time.sleep(0.05)
+if pid_file:
+    pid_file.unlink(missing_ok=True)
+sys.exit(0)
+""",
+    )
+
+    write_stub(
+        "nmcli",
+        common
+        + """
+args = sys.argv[1:]
+log("nmcli", args)
+sys.exit(0)
+""",
+    )
+
+    return log_file
+
+
+def read_logs(log_file: Path):
+    if not log_file.exists():
+        return []
+    return [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
+class HotspotContractTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="hotspot-contract-"))
+        self.xdg_state = self.tmp / "state"
+        self.run_dir = self.tmp / "run"
+        self.run_dir.mkdir(parents=True, exist_ok=True)
+        self.stub_dir = self.tmp / "stubs"
+        self.stub_state = self.tmp / "stub_state"
+        self.stub_state.mkdir(parents=True, exist_ok=True)
+        self.ip_forward = self.tmp / "ip_forward"
+        self.ip_forward.write_text("0\n", encoding="utf-8")
+        self.log_file = make_stub_bin(self.stub_dir, self.stub_state)
+        self.sock_path = self.run_dir / "control.sock"
+        self.defaults_path = self.tmp / "defaults.json"
+        self.defaults_path.write_text(
+            json.dumps(
+                {
+                    "hostname": "zbook",
+                    "ssid": None,
+                    "security": "wpa2-psk",
+                    "band": "2.4ghz",
+                    "maxClients": 8,
+                    "autoOffEnabled": True,
+                    "autoOffSeconds": 300,
+                }
+            ),
+            encoding="utf-8",
+        )
+        self.daemon_cfg_path = self.tmp / "daemon.json"
+        self.daemon_cfg_path.write_text(
+            json.dumps(
+                {
+                    "socketPath": str(self.sock_path),
+                    "stateDir": str(self.run_dir),
+                    "allowedUid": os.getuid(),
+                    "allowedUser": "tester",
+                    "ipForwardPath": str(self.ip_forward),
+                    "subnet": "10.42.0.0/24",
+                    "gateway": "10.42.0.1",
+                    "dhcpStart": "10.42.0.10",
+                    "dhcpEnd": "10.42.0.250",
+                    "defaultBand": "2.4ghz",
+                    "defaultMaxClients": 8,
+                    "defaultAutoOffEnabled": True,
+                    "defaultAutoOffSeconds": 300,
+                }
+            ),
+            encoding="utf-8",
+        )
+        self.daemon_proc = None
+
+    def tearDown(self):
+        self.stop_daemon()
+        import shutil
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def base_env(self, extra=None):
+        env = {
+            "PATH": f"{self.stub_dir}:{os.environ.get('PATH', '')}",
+            "XDG_STATE_HOME": str(self.xdg_state),
+            "NIXOS_HOTSPOT_SOCKET": str(self.sock_path),
+            "NIXOS_HOTSPOT_DEFAULTS": str(self.defaults_path),
+            "PYTHONDONTWRITEBYTECODE": "1",
+        }
+        if extra:
+            env.update(extra)
+        return env
+
+    def start_daemon(self, extra_env=None, allowed_uid=None):
+        if allowed_uid is not None:
+            cfg = json.loads(self.daemon_cfg_path.read_text(encoding="utf-8"))
+            cfg["allowedUid"] = allowed_uid
+            self.daemon_cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+        self.daemon_proc = subprocess.Popen(
+            [sys.executable, str(SRC_DIR / "hotspot_daemon.py"), "--config", str(self.daemon_cfg_path)],
+            env=self.base_env(extra_env),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        deadline = time.time() + 5.0
+        while time.time() < deadline:
+            if self.sock_path.exists():
+                return
+            if self.daemon_proc.poll() is not None:
+                out, err = self.daemon_proc.communicate()
+                self.fail(f"daemon exited early: rc={self.daemon_proc.returncode}\nstdout={out}\nstderr={err}")
+            time.sleep(0.05)
+        self.fail("daemon socket did not appear in time")
+
+    def stop_daemon(self):
+        if self.daemon_proc is not None:
+            if self.daemon_proc.poll() is None:
+                self.daemon_proc.send_signal(signal.SIGTERM)
+                try:
+                    self.daemon_proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    self.daemon_proc.kill()
+                    self.daemon_proc.wait(timeout=5)
+            for stream in (self.daemon_proc.stdout, self.daemon_proc.stderr):
+                if stream is not None:
+                    stream.close()
+        self.daemon_proc = None
+
+    def run_cli(self, *args, extra_env=None):
+        return subprocess.run(
+            [sys.executable, str(SRC_DIR / "hotspot_cli.py"), *args],
+            env=self.base_env(extra_env),
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+
+    def send_raw(self, payload: dict) -> dict:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(5)
+            s.connect(str(self.sock_path))
+            s.sendall((json.dumps(payload) + "\n").encode("utf-8"))
+            data = b""
+            while b"\n" not in data:
+                chunk = s.recv(4096)
+                if not chunk:
+                    break
+                data += chunk
+        return json.loads(data.decode("utf-8"))
+
+    # ── Slice 1: Runtime Layer seeding & 0600 permissions ───────────────────
+    def test_seeds_runtime_config_with_0600_and_persists(self):
+        r = self.run_cli("status")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        cfg_path = self.xdg_state / "nixos" / "hotspot.json"
+        self.assertTrue(cfg_path.exists())
+        mode = stat.S_IMODE(cfg_path.stat().st_mode)
+        self.assertEqual(mode, 0o600, f"expected 0600, got {oct(mode)}")
+
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        self.assertEqual(cfg["ssid"], "zbook-hotspot")
+        self.assertEqual(cfg["security"], "wpa2-psk")
+        self.assertEqual(len(cfg["password"]), 12)
+        self.assertTrue(cfg["password"].isalnum())
+        self.assertEqual(cfg["band"], "2.4ghz")
+        self.assertEqual(cfg["maxClients"], 8)
+        self.assertIs(cfg["autoOffEnabled"], True)
+        self.assertEqual(cfg["autoOffSeconds"], 300)
+
+        # Does not overwrite existing user config
+        cfg["ssid"] = "custom-persist"
+        cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+        os.chmod(cfg_path, 0o600)
+        r2 = self.run_cli("status")
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        cfg2 = json.loads(cfg_path.read_text(encoding="utf-8"))
+        self.assertEqual(cfg2["ssid"], "custom-persist")
+
+    def test_refuses_symlink_runtime_config(self):
+        cfg_dir = self.xdg_state / "nixos"
+        cfg_dir.mkdir(parents=True, exist_ok=True)
+        target = self.tmp / "target.json"
+        target.write_text("{}", encoding="utf-8")
+        (cfg_dir / "hotspot.json").symlink_to(target)
+        r = self.run_cli("status")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("symlink", r.stderr.lower())
+
+    # ── Slice 2: Strict input validation ────────────────────────────────────
+    def test_rejects_invalid_configs(self):
+        self.start_daemon()
+        base = {
+            "ssid": "valid-ap",
+            "security": "wpa2-psk",
+            "password": "ValidPassword1",
+            "band": "2.4ghz",
+            "maxClients": 8,
+            "autoOffEnabled": True,
+            "autoOffSeconds": 300,
+        }
+        bad_cases = [
+            ("empty ssid", {"ssid": ""}),
+            ("too long ssid", {"ssid": "a" * 33}),
+            ("utf8 >32 bytes ssid", {"ssid": "é" * 17}),
+            ("shell metachar ssid ;", {"ssid": "ok;rm -rf /"}),
+            ("shell metachar ssid $()", {"ssid": "ok$(id)"}),
+            ("shell metachar ssid backtick", {"ssid": "ok`id`"}),
+            ("newline ssid", {"ssid": "ok\nline"}),
+            ("short passphrase", {"password": "short"}),
+            ("too long passphrase", {"password": "a" * 64}),
+            ("shell metachar passphrase", {"password": "pass;word123"}),
+            ("non-empty open passphrase", {"security": "open", "password": "secret123"}),
+            ("invalid security enum", {"security": "wep"}),
+            ("invalid band enum", {"band": "6ghz"}),
+            ("maxClients 0", {"maxClients": 0}),
+            ("maxClients 17", {"maxClients": 17}),
+            ("maxClients bool", {"maxClients": True}),
+            ("autoOffSeconds low", {"autoOffSeconds": 10}),
+            ("autoOffSeconds high", {"autoOffSeconds": 9999}),
+            ("autoOffSeconds bool", {"autoOffSeconds": False}),
+            ("autoOffEnabled non-bool", {"autoOffEnabled": "yes"}),
+            ("unknown key", {"extraField": "boom"}),
+        ]
+        for label, patch in bad_cases:
+            with self.subTest(label=label):
+                cfg = dict(base)
+                cfg.update(patch)
+                resp = self.send_raw({"action": "start", "config": cfg})
+                self.assertFalse(resp["ok"], f"{label} should have been rejected: {resp}")
+                self.assertTrue(resp.get("error"), f"{label} missing error message")
+
+        # Verify zero subprocess side effects occurred on rejected requests
+        self.assertEqual(read_logs(self.log_file), [])
+
+    # ── Slice 3: status & capabilities JSON schemas ─────────────────────────
+    def test_status_and_capabilities_schemas(self):
+        self.start_daemon()
+        sr = self.run_cli("status")
+        self.assertEqual(sr.returncode, 0, sr.stderr)
+        status = json.loads(sr.stdout)
+        expected_status_keys = {
+            "state",
+            "active",
+            "mode",
+            "interface",
+            "uplink",
+            "uplinkType",
+            "gateway",
+            "subnet",
+            "frequency",
+            "ssid",
+            "security",
+            "band",
+            "maxClients",
+            "clientCount",
+            "clients",
+            "autoOffEnabled",
+            "autoOffSeconds",
+            "idleSecondsRemaining",
+            "error",
+        }
+        self.assertEqual(set(status.keys()), expected_status_keys)
+        self.assertNotIn("password", status)
+        self.assertEqual(status["state"], "off")
+        self.assertIs(status["active"], False)
+        self.assertEqual(status["clients"], [])
+
+        cr = self.run_cli("capabilities")
+        self.assertEqual(cr.returncode, 0, cr.stderr)
+        caps = json.loads(cr.stdout)
+        self.assertTrue(caps["supported"])
+        self.assertIn("p2p-go", caps["modes"])
+        self.assertTrue(caps["bands"]["2.4ghz"]["available"])
+        self.assertEqual(caps["bands"]["2.4ghz"]["frequency"], 2437)
+        self.assertFalse(caps["bands"]["5ghz"]["available"])
+        self.assertIn("no IR", caps["bands"]["5ghz"]["reason"])
+        self.assertEqual(caps["uplink"]["interface"], "wlp0s20f3")
+        self.assertEqual(caps["uplink"]["type"], "wifi")
+        self.assertIs(caps["uplink"]["concurrentRequired"], True)
+        self.assertEqual(caps["maxClientsRange"], {"min": 1, "max": 16, "default": 8})
+
+    # ── Slice 4: Start / active / stop / toggle lifecycle with WARP uplink ──
+    def test_start_toggle_stop_lifecycle_and_warp_uplink(self):
+        self.start_daemon(extra_env={"STUB_UPLINK": "CloudflareWARP"})
+        r_start = self.run_cli("start")
+        self.assertEqual(r_start.returncode, 0, r_start.stderr)
+        st = json.loads(r_start.stdout)
+        self.assertEqual(st["state"], "on")
+        self.assertIs(st["active"], True)
+        self.assertEqual(st["mode"], "p2p-go")
+        self.assertEqual(st["interface"], "p2p-wlp0s20-0")
+        self.assertEqual(st["uplink"], "CloudflareWARP")
+        self.assertEqual(st["uplinkType"], "vpn")
+        self.assertEqual(st["frequency"], 2437)
+        self.assertEqual(self.ip_forward.read_text(encoding="utf-8").strip(), "1")
+
+        logs = read_logs(self.log_file)
+        # Verify AddPersistentGroup used mode u 3 and GroupAdd used frequency i 2437
+        add_pg = [e["args"] for e in logs if e["tool"] == "busctl" and "AddPersistentGroup" in e["args"]]
+        self.assertEqual(len(add_pg), 1)
+        self.assertIn("mode", add_pg[0])
+        mode_idx = add_pg[0].index("mode")
+        self.assertEqual(add_pg[0][mode_idx : mode_idx + 3], ["mode", "u", "3"])
+
+        group_add = [e["args"] for e in logs if e["tool"] == "busctl" and "GroupAdd" in e["args"]]
+        self.assertEqual(len(group_add), 1)
+        freq_idx = group_add[0].index("frequency")
+        self.assertEqual(group_add[0][freq_idx : freq_idx + 3], ["frequency", "i", "2437"])
+
+        # Verify dnsmasq invoked with isolated flags and --dhcp-lease-max=8
+        dm_calls = [e["args"] for e in logs if e["tool"] == "dnsmasq"]
+        self.assertEqual(len(dm_calls), 1)
+        self.assertIn("--conf-file=/dev/null", dm_calls[0])
+        self.assertIn("--dhcp-lease-max=8", dm_calls[0])
+        self.assertIn("--interface=p2p-wlp0s20-0", dm_calls[0])
+
+        # Verify NAT masquerade targets CloudflareWARP
+        nat_calls = [
+            e["args"]
+            for e in logs
+            if e["tool"] == "iptables" and "MASQUERADE" in e["args"]
+        ]
+        self.assertTrue(any("CloudflareWARP" in a for a in nat_calls), nat_calls)
+
+        # Toggle while active stops cleanly
+        r_toggle = self.run_cli("toggle")
+        self.assertEqual(r_toggle.returncode, 0, r_toggle.stderr)
+        st2 = json.loads(r_toggle.stdout)
+        self.assertEqual(st2["state"], "off")
+        self.assertIs(st2["active"], False)
+        self.assertIsNone(st2["interface"])
+        self.assertEqual(self.ip_forward.read_text(encoding="utf-8").strip(), "0")
+        self.assertFalse((self.stub_state / "sta_disconnected").exists())
+        self.assertFalse((self.stub_state / "go_active").exists())
+        chains = json.loads((self.stub_state / "iptables_chains.json").read_text(encoding="utf-8"))
+        for key in list(chains.keys()):
+            self.assertNotIn("nixos-hotspot-", key)
+
+    # ── Slice 5: Startup failure rollback & cleanup ─────────────────────────
+    def test_startup_failure_rolls_back_cleanly(self):
+        for fail_step in ("group_add", "dnsmasq", "iptables"):
+            with self.subTest(fail_step=fail_step):
+                self.stop_daemon()
+                (self.stub_state / "go_active").unlink(missing_ok=True)
+                (self.stub_state / "iptables_chains.json").unlink(missing_ok=True)
+                self.ip_forward.write_text("0\n", encoding="utf-8")
+                self.start_daemon(extra_env={"STUB_FAIL": fail_step})
+
+                r = self.run_cli("start")
+                self.assertNotEqual(r.returncode, 0)
+                st = json.loads(r.stdout)
+                self.assertEqual(st["state"], "error")
+                self.assertIs(st["active"], False)
+                self.assertTrue(st["error"])
+                self.assertEqual(self.ip_forward.read_text(encoding="utf-8").strip(), "0")
+                self.assertFalse((self.stub_state / "go_active").exists())
+                self.assertFalse((self.stub_state / "sta_disconnected").exists())
+                chains_file = self.stub_state / "iptables_chains.json"
+                if chains_file.exists():
+                    chains = json.loads(chains_file.read_text(encoding="utf-8"))
+                    for key in chains.keys():
+                        self.assertNotIn("nixos-hotspot-", key)
+
+    # ── Slice 6: Encryption mode D-Bus mapping ──────────────────────────────
+    def test_encryption_mode_dbus_mapping(self):
+        self.start_daemon()
+        cases = [
+            ("wpa2-psk", "ValidPassword1", "WPA-PSK", None, True),
+            ("wpa2-wpa3-mixed", "ValidPassword1", "WPA-PSK SAE", "1", True),
+            ("wpa3-sae", "ValidPassword1", "SAE", "2", True),
+            ("open", "", "NONE", None, False),
+        ]
+        for sec, pw, expected_km, expected_pmf, expect_psk in cases:
+            with self.subTest(security=sec):
+                self.log_file.unlink(missing_ok=True)
+                cfg = {
+                    "ssid": "mode-test",
+                    "security": sec,
+                    "password": pw,
+                    "band": "2.4ghz",
+                    "maxClients": 4,
+                    "autoOffEnabled": True,
+                    "autoOffSeconds": 300,
+                }
+                resp = self.send_raw({"action": "start", "config": cfg})
+                self.assertTrue(resp["ok"], resp)
+                logs = read_logs(self.log_file)
+                add_pg = [e["args"] for e in logs if e["tool"] == "busctl" and "AddPersistentGroup" in e["args"]]
+                self.assertEqual(len(add_pg), 1)
+                args = add_pg[0]
+                self.assertEqual(args[args.index("key_mgmt") : args.index("key_mgmt") + 3], ["key_mgmt", "s", expected_km])
+                self.assertEqual("psk" in args, expect_psk)
+                if expected_pmf is not None:
+                    self.assertEqual(args[args.index("ieee80211w") : args.index("ieee80211w") + 3], ["ieee80211w", "u", expected_pmf])
+                stop_resp = self.send_raw({"action": "stop"})
+                self.assertTrue(stop_resp["ok"], stop_resp)
+
+    # ── Slice 7: Peer UID authorization check ───────────────────────────────
+    def test_rejects_unauthorized_peer_uid(self):
+        self.start_daemon(allowed_uid=os.getuid() + 1000)
+        resp = self.send_raw({"action": "status"})
+        self.assertFalse(resp["ok"])
+        self.assertIn("unauthorized", resp["error"].lower())
+
+
+if __name__ == "__main__":
+    unittest.main()
