@@ -4,6 +4,7 @@
   makeWrapper,
   python3,
   dnsmasq,
+  hostapd,
   iptables,
   iw,
   iproute2,
@@ -39,6 +40,7 @@ stdenv.mkDerivation {
       --prefix PATH : "${lib.makeBinPath [
       coreutils
       dnsmasq
+      hostapd
       iproute2
       iptables
       iw

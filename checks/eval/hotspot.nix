@@ -64,6 +64,7 @@ in {
     # Enabled on zbook with required runtime packages
     assert lib.assertMsg zbookCfg.nixos.network.hotspot.enable "zbook must enable nixos.network.hotspot";
     assert lib.assertMsg (hasPkgExactOrPrefix "dnsmasq" zbookSysPkgNames) "zbook must install dnsmasq";
+    assert lib.assertMsg (hasPkgExactOrPrefix "hostapd" zbookSysPkgNames) "zbook must install hostapd";
     assert lib.assertMsg (hasPkgExactOrPrefix "iptables" zbookSysPkgNames) "zbook must install iptables";
     assert lib.assertMsg (hasPkgExactOrPrefix "iw" zbookSysPkgNames) "zbook must install iw";
     assert lib.assertMsg (hasPkgExactOrPrefix "nixos-hotspot" zbookSysPkgNames) "zbook must install nixos-hotspot CLI";

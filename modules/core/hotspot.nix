@@ -55,6 +55,17 @@
         fi
         rm -f "$pidfile"
       fi
+      hpidfile="${stateDir}/hostapd.pid"
+      if [ -f "$hpidfile" ]; then
+        hpid="$(cat "$hpidfile" 2>/dev/null || true)"
+        if [ -n "$hpid" ] && kill -0 "$hpid" 2>/dev/null; then
+          kill -TERM "$hpid" 2>/dev/null || true
+          sleep 0.2
+          kill -KILL "$hpid" 2>/dev/null || true
+        fi
+        rm -f "$hpidfile"
+      fi
+      rm -f "${stateDir}/hostapd.conf"
       iptables -D FORWARD -j nixos-hotspot-fwd 2>/dev/null || true
       iptables -F nixos-hotspot-fwd 2>/dev/null || true
       iptables -X nixos-hotspot-fwd 2>/dev/null || true
@@ -120,6 +131,7 @@ in {
   config = lib.mkIf cfg.enable {
     environment.systemPackages = [
       pkgs.dnsmasq
+      pkgs.hostapd
       pkgs.iptables
       pkgs.iw
       hotspotPkg

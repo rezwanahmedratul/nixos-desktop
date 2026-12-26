@@ -34,6 +34,31 @@ Wiphy phy0
 \t\t   total <= 3, #channels <= 1
 """
 
+IW_PHY_5GHZ_OPEN = """\
+Wiphy phy0
+\tSupported interface modes:
+\t\t * managed
+\t\t * AP
+\t\t * P2P-client
+\t\t * P2P-GO
+\t\t * P2P-device
+\tBand 1:
+\t\tFrequencies:
+\t\t\t* 2412.0 MHz [1] (22.0 dBm)
+\t\t\t* 2437.0 MHz [6] (22.0 dBm)
+\t\t\t* 2462.0 MHz [11] (22.0 dBm)
+\tBand 2:
+\t\tFrequencies:
+\t\t\t* 5180.0 MHz [36] (22.0 dBm)
+\t\t\t* 5240.0 MHz [48] (22.0 dBm)
+\t\t\t* 5260.0 MHz [52] (22.0 dBm) (no IR, radar detection)
+\tvalid interface combinations:
+\t\t * #{ managed } <= 1, #{ P2P-client, P2P-GO } <= 1, #{ P2P-device } <= 1,
+\t\t   total <= 3, #channels <= 2
+\t\t * #{ managed } <= 1, #{ AP, P2P-client, P2P-GO } <= 1, #{ P2P-device } <= 1,
+\t\t   total <= 3, #channels <= 1
+"""
+
 IW_DEV_STA_ONLY = """\
 phy#0
 \tUnnamed/non-netdev interface
@@ -47,6 +72,19 @@ phy#0
 \t\tssid Ratul 5G
 \t\ttype managed
 \t\tchannel 48 (5240 MHz), width: 160 MHz, center1: 5250 MHz
+"""
+
+IW_DEV_DISCONNECTED = """\
+phy#0
+\tUnnamed/non-netdev interface
+\t\twdev 0x17
+\t\taddr e4:c7:67:52:6a:7f
+\t\ttype P2P-device
+\tInterface wlp0s20f3
+\t\tifindex 2
+\t\twdev 0x1
+\t\taddr e4:c7:67:52:6a:7f
+\t\ttype managed
 """
 
 IW_DEV_WITH_GO = IW_DEV_STA_ONLY + """\
@@ -150,11 +188,38 @@ sys.exit(0)
         + f"""
 args = sys.argv[1:]
 log("iw", args)
+phy_mode = os.environ.get("STUB_PHY", "no_ir")
+sta_connected = os.environ.get("STUB_STA_CONNECTED", "1") == "1"
+ap_flag = STATE / "ap_iface"
 if args == ["list"] or args == ["phy", "phy0", "info"]:
-    print({IW_PHY_NO_IR!r})
+    print({IW_PHY_5GHZ_OPEN!r} if phy_mode == "5ghz_open" else {IW_PHY_NO_IR!r})
     sys.exit(0)
 if args == ["dev"]:
-    print({IW_DEV_WITH_GO!r} if GO_FLAG.exists() else {IW_DEV_STA_ONLY!r})
+    base = {IW_DEV_STA_ONLY!r} if sta_connected else {IW_DEV_DISCONNECTED!r}
+    if GO_FLAG.exists():
+        base += \"\"\"\\tInterface p2p-wlp0s20-0
+\\t\\tifindex 5
+\\t\\twdev 0x18
+\\t\\taddr e6:c7:67:52:6a:7f
+\\t\\ttype P2P-GO
+\\t\\tchannel 6 (2437 MHz), width: 20 MHz, center1: 2437 MHz
+\"\"\"
+    if ap_flag.exists():
+        ap_name = ap_flag.read_text(encoding="utf-8").strip()
+        base += f\"\"\"\\tInterface {{ap_name}}
+\\t\\tifindex 6
+\\t\\twdev 0x19
+\\t\\taddr e6:c7:67:52:6a:70
+\\t\\ttype AP
+\"\"\"
+    print(base)
+    sys.exit(0)
+if len(args) == 6 and args[0] == "dev" and args[2:4] == ["interface", "add"] and args[5] == "__ap":
+    ap_flag.write_text(args[4], encoding="utf-8")
+    sys.exit(0)
+if len(args) == 4 and args[0] == "dev" and args[3] == "del":
+    if ap_flag.exists() and ap_flag.read_text(encoding="utf-8").strip() == args[2]:
+        ap_flag.unlink(missing_ok=True)
     sys.exit(0)
 sys.exit(0)
 """,
@@ -270,6 +335,48 @@ sys.exit(0)
         + """
 args = sys.argv[1:]
 log("nmcli", args)
+sys.exit(0)
+""",
+    )
+
+    write_stub(
+        "hostapd",
+        common
+        + """
+import signal, stat, time
+args = sys.argv[1:]
+log("hostapd", args)
+if os.environ.get("STUB_FAIL") == "hostapd":
+    print("stub hostapd initialization failed", file=sys.stderr)
+    sys.exit(2)
+pid_file = None
+conf_path = None
+i = 0
+while i < len(args):
+    if args[i] == "-P" and i + 1 < len(args):
+        pid_file = Path(args[i + 1])
+        i += 2
+        continue
+    if not args[i].startswith("-"):
+        conf_path = Path(args[i])
+    i += 1
+if conf_path and conf_path.exists():
+    mode = stat.S_IMODE(conf_path.stat().st_mode)
+    (STATE / "hostapd_conf_mode").write_text(oct(mode), encoding="utf-8")
+    (STATE / "hostapd_conf_copy").write_text(conf_path.read_text(encoding="utf-8"), encoding="utf-8")
+if pid_file:
+    pid_file.parent.mkdir(parents=True, exist_ok=True)
+    pid_file.write_text(str(os.getpid()), encoding="utf-8")
+running = True
+def _stop(_sig, _frame):
+    global running
+    running = False
+signal.signal(signal.SIGTERM, _stop)
+signal.signal(signal.SIGINT, _stop)
+while running:
+    time.sleep(0.05)
+if pid_file:
+    pid_file.unlink(missing_ok=True)
 sys.exit(0)
 """,
     )
@@ -662,6 +769,190 @@ class HotspotContractTest(unittest.TestCase):
         resp = self.send_raw({"action": "status"})
         self.assertFalse(resp["ok"])
         self.assertIn("unauthorized", resp["error"].lower())
+
+    # ── Slice 8: Wired Ethernet uplink selects classic AP (hostapd) ─────────
+    def test_ethernet_uplink_uses_hostapd_ap_and_tears_down_cleanly(self):
+        self.start_daemon(
+            extra_env={
+                "STUB_UPLINK": "enp0s31f6",
+                "STUB_STA_CONNECTED": "0",
+                "STUB_PHY": "no_ir",
+            }
+        )
+        cr = self.run_cli("capabilities")
+        self.assertEqual(cr.returncode, 0, cr.stderr)
+        caps = json.loads(cr.stdout)
+        self.assertEqual(caps["uplink"], {"interface": "enp0s31f6", "type": "ethernet", "concurrentRequired": False})
+        self.assertIn("ap", caps["modes"])
+        self.assertIn("p2p-go", caps["modes"])
+        self.assertFalse(caps["bands"]["5ghz"]["available"])
+        self.assertIn("no IR", caps["bands"]["5ghz"]["reason"])
+
+        sr = self.run_cli("start")
+        self.assertEqual(sr.returncode, 0, sr.stderr)
+        st = json.loads(sr.stdout)
+        self.assertEqual(st["state"], "on")
+        self.assertEqual(st["mode"], "ap")
+        self.assertEqual(st["uplink"], "enp0s31f6")
+        self.assertEqual(st["uplinkType"], "ethernet")
+        self.assertEqual(st["frequency"], 2437)
+        self.assertTrue(st["interface"].startswith("ap-"))
+
+        self.assertEqual((self.stub_state / "hostapd_conf_mode").read_text(encoding="utf-8"), "0o600")
+        conf_txt = (self.stub_state / "hostapd_conf_copy").read_text(encoding="utf-8")
+        self.assertIn("hw_mode=g", conf_txt)
+        self.assertIn("channel=6", conf_txt)
+        self.assertIn("max_num_sta=8", conf_txt)
+        self.assertIn("wpa_key_mgmt=WPA-PSK", conf_txt)
+
+        logs = read_logs(self.log_file)
+        self.assertTrue(any(e["tool"] == "hostapd" for e in logs))
+        self.assertFalse(any(e["tool"] == "busctl" and "GroupAdd" in e["args"] for e in logs))
+        nat_calls = [e["args"] for e in logs if e["tool"] == "iptables" and "MASQUERADE" in e["args"]]
+        self.assertTrue(any("enp0s31f6" in a for a in nat_calls), nat_calls)
+
+        stop_r = self.run_cli("stop")
+        self.assertEqual(stop_r.returncode, 0, stop_r.stderr)
+        self.assertFalse((self.stub_state / "ap_iface").exists())
+        self.assertFalse((self.run_dir / "hostapd.pid").exists())
+        self.assertFalse((self.run_dir / "hostapd.conf").exists())
+        self.assertEqual(self.ip_forward.read_text(encoding="utf-8").strip(), "0")
+        chains = json.loads((self.stub_state / "iptables_chains.json").read_text(encoding="utf-8"))
+        for key in chains.keys():
+            self.assertNotIn("nixos-hotspot-", key)
+
+    # ── Slice 9: Ethernet uplink falls back to P2P-GO when hostapd missing ──
+    def test_ethernet_uplink_falls_back_to_p2p_go_without_hostapd(self):
+        (self.stub_dir / "hostapd").unlink()
+        self.start_daemon(
+            extra_env={
+                "STUB_UPLINK": "enp0s31f6",
+                "STUB_STA_CONNECTED": "0",
+                "STUB_PHY": "no_ir",
+            }
+        )
+        cr = self.run_cli("capabilities")
+        self.assertEqual(cr.returncode, 0, cr.stderr)
+        caps = json.loads(cr.stdout)
+        self.assertNotIn("ap", caps["modes"])
+        self.assertIn("p2p-go", caps["modes"])
+        self.assertEqual(caps["uplink"]["type"], "ethernet")
+        self.assertIs(caps["uplink"]["concurrentRequired"], False)
+
+        sr = self.run_cli("start")
+        self.assertEqual(sr.returncode, 0, sr.stderr)
+        st = json.loads(sr.stdout)
+        self.assertEqual(st["mode"], "p2p-go")
+        self.assertEqual(st["uplink"], "enp0s31f6")
+        self.assertEqual(st["uplinkType"], "ethernet")
+        self.run_cli("stop")
+
+    # ── Slice 10: Ethernet 5 GHz succeeds when firmware allows initiation ───
+    def test_ethernet_uplink_5ghz_when_not_no_ir(self):
+        self.start_daemon(
+            extra_env={
+                "STUB_UPLINK": "enp0s31f6",
+                "STUB_STA_CONNECTED": "0",
+                "STUB_PHY": "5ghz_open",
+            }
+        )
+        cr = self.run_cli("capabilities")
+        self.assertEqual(cr.returncode, 0, cr.stderr)
+        caps = json.loads(cr.stdout)
+        self.assertTrue(caps["bands"]["5ghz"]["available"])
+        self.assertEqual(caps["bands"]["5ghz"]["frequency"], 5180)
+        self.assertEqual(caps["bands"]["5ghz"]["channel"], 36)
+        self.assertIsNone(caps["bands"]["5ghz"]["reason"])
+
+        cfg = {
+            "ssid": "eth-5g",
+            "security": "wpa3-sae",
+            "password": "ValidPassword1",
+            "band": "5ghz",
+            "maxClients": 6,
+            "autoOffEnabled": True,
+            "autoOffSeconds": 300,
+        }
+        resp = self.send_raw({"action": "start", "config": cfg})
+        self.assertTrue(resp["ok"], resp)
+        self.assertEqual(resp["status"]["mode"], "ap")
+        self.assertEqual(resp["status"]["frequency"], 5180)
+        conf_txt = (self.stub_state / "hostapd_conf_copy").read_text(encoding="utf-8")
+        self.assertIn("hw_mode=a", conf_txt)
+        self.assertIn("channel=36", conf_txt)
+        self.assertIn("wpa_key_mgmt=SAE", conf_txt)
+        self.assertIn("ieee80211w=2", conf_txt)
+        self.assertIn("sae_password=ValidPassword1", conf_txt)
+        self.send_raw({"action": "stop"})
+
+    # ── Slice 11: Missing uplink fails cleanly with no side effects ─────────
+    def test_missing_uplink_reports_and_fails_cleanly(self):
+        self.start_daemon(extra_env={"STUB_UPLINK": "NONE"})
+        cr = self.run_cli("capabilities")
+        self.assertEqual(cr.returncode, 0, cr.stderr)
+        caps = json.loads(cr.stdout)
+        self.assertIsNone(caps["uplink"]["interface"])
+        self.assertIsNone(caps["uplink"]["type"])
+
+        sr = self.run_cli("start")
+        self.assertNotEqual(sr.returncode, 0)
+        st = json.loads(sr.stdout)
+        self.assertEqual(st["state"], "error")
+        self.assertIn("uplink", st["error"].lower())
+        self.assertFalse((self.stub_state / "go_active").exists())
+        self.assertFalse((self.stub_state / "ap_iface").exists())
+        self.assertFalse((self.run_dir / "dnsmasq.pid").exists())
+        self.assertFalse((self.run_dir / "hostapd.pid").exists())
+        self.assertEqual(self.ip_forward.read_text(encoding="utf-8").strip(), "0")
+
+    # ── Slice 12: Unavailable band/mode fails cleanly with zero leaks ───────
+    def test_unavailable_band_and_mode_fail_cleanly(self):
+        self.start_daemon(extra_env={"STUB_UPLINK": "wlp0s20f3", "STUB_PHY": "no_ir"})
+        cfg_5g = {
+            "ssid": "nope-5g",
+            "security": "wpa2-psk",
+            "password": "ValidPassword1",
+            "band": "5ghz",
+            "maxClients": 4,
+            "autoOffEnabled": True,
+            "autoOffSeconds": 300,
+        }
+        resp_5g = self.send_raw({"action": "start", "config": cfg_5g})
+        self.assertFalse(resp_5g["ok"])
+        self.assertIn("no IR", resp_5g["error"])
+        self.assertEqual(resp_5g["status"]["state"], "error")
+        self.assertFalse((self.stub_state / "go_active").exists())
+        self.assertFalse((self.stub_state / "ap_iface").exists())
+        self.assertFalse((self.stub_state / "sta_disconnected").exists())
+
+        cfg_24 = dict(cfg_5g, band="2.4ghz")
+        resp_ap = self.send_raw({"action": "start", "config": cfg_24, "mode": "ap"})
+        self.assertFalse(resp_ap["ok"])
+        self.assertIn("unavailable", resp_ap["error"].lower())
+        self.assertFalse((self.stub_state / "go_active").exists())
+        self.assertFalse((self.stub_state / "ap_iface").exists())
+        self.assertFalse((self.run_dir / "dnsmasq.pid").exists())
+        self.assertFalse((self.run_dir / "hostapd.pid").exists())
+        self.assertEqual(self.ip_forward.read_text(encoding="utf-8").strip(), "0")
+
+    # ── Slice 13: hostapd startup failure rolls back virtual AP cleanly ─────
+    def test_hostapd_failure_rolls_back_ap_iface_and_state(self):
+        self.start_daemon(
+            extra_env={
+                "STUB_UPLINK": "enp0s31f6",
+                "STUB_STA_CONNECTED": "0",
+                "STUB_FAIL": "hostapd",
+            }
+        )
+        r = self.run_cli("start")
+        self.assertNotEqual(r.returncode, 0)
+        st = json.loads(r.stdout)
+        self.assertEqual(st["state"], "error")
+        self.assertIn("hostapd", st["error"].lower())
+        self.assertFalse((self.stub_state / "ap_iface").exists())
+        self.assertFalse((self.run_dir / "hostapd.pid").exists())
+        self.assertFalse((self.run_dir / "hostapd.conf").exists())
+        self.assertEqual(self.ip_forward.read_text(encoding="utf-8").strip(), "0")
 
 
 if __name__ == "__main__":
