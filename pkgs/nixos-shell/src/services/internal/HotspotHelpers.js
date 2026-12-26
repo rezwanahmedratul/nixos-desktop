@@ -3,6 +3,13 @@
 var VALID_STATES = ["off", "starting", "on", "stopping", "error"]
 var VALID_SECURITY = ["wpa2-psk", "wpa2-wpa3-mixed", "wpa3-sae", "open"]
 var VALID_BANDS = ["2.4ghz", "5ghz"]
+var FORBIDDEN_CHARS = ";`$|&<>\\\"'\r\n"
+var SECURITY_OPTIONS = [
+  { value: "wpa2-psk", label: "WPA2-PSK" },
+  { value: "wpa2-wpa3-mixed", label: "WPA2/WPA3 mixed" },
+  { value: "wpa3-sae", label: "WPA3-SAE" },
+  { value: "open", label: "Open" }
+]
 
 function _parseObject(raw) {
   if (raw && typeof raw === "object" && !Array.isArray(raw)) return raw
@@ -281,4 +288,155 @@ function formatWifiQrPayload(ssid, password, security) {
     parts.push("P:" + escapeWifiQrField(password))
   }
   return parts.join(";") + ";;"
+}
+
+function utf8ByteLength(value) {
+  const s = String(value === undefined || value === null ? "" : value)
+  let bytes = 0
+  for (let i = 0; i < s.length; i++) {
+    const code = s.charCodeAt(i)
+    if (code < 0x80) bytes += 1
+    else if (code < 0x800) bytes += 2
+    else if (code >= 0xD800 && code <= 0xDBFF) {
+      bytes += 4
+      i += 1
+    } else {
+      bytes += 3
+    }
+  }
+  return bytes
+}
+
+function _hasForbiddenOrControl(value, asciiOnly) {
+  const s = String(value || "")
+  for (let i = 0; i < s.length; i++) {
+    const ch = s.charAt(i)
+    const code = s.charCodeAt(i)
+    if (FORBIDDEN_CHARS.indexOf(ch) >= 0) return true
+    if (code < 0x20 || code === 0x7F) return true
+    if (asciiOnly && code > 0x7E) return true
+  }
+  return false
+}
+
+function encryptionOptions(capabilities) {
+  const rawSec = capabilities && capabilities.security ? capabilities.security : null
+  const out = []
+  for (let i = 0; i < SECURITY_OPTIONS.length; i++) {
+    const opt = SECURITY_OPTIONS[i]
+    const cap = rawSec && rawSec[opt.value] ? rawSec[opt.value] : null
+    out.push({
+      value: opt.value,
+      label: opt.label,
+      available: cap ? cap.available !== false : true,
+      reason: cap ? _asNullableString(cap.reason) : ""
+    })
+  }
+  return out
+}
+
+function maxClientsRange(capabilities) {
+  const r = capabilities && capabilities.maxClientsRange ? capabilities.maxClientsRange : null
+  const minVal = r && r.min > 0 ? Math.floor(r.min) : 1
+  const maxVal = r && r.max >= minVal ? Math.floor(r.max) : 16
+  const defVal = r && r.defaultValue >= minVal && r.defaultValue <= maxVal ? Math.floor(r.defaultValue) : 8
+  return { min: minVal, max: maxVal, defaultValue: defVal }
+}
+
+function normalizeConfig(raw) {
+  const data = _parseObject(raw)
+  if (!data) return null
+  const maxClients = _asNullableInt(data.maxClients)
+  const autoOffSeconds = _asNullableInt(data.autoOffSeconds)
+  return {
+    ssid: data.ssid !== undefined && data.ssid !== null ? String(data.ssid) : "",
+    security: _asNullableString(data.security) || "wpa2-psk",
+    password: data.password !== undefined && data.password !== null ? String(data.password) : "",
+    band: _asNullableString(data.band) || "2.4ghz",
+    maxClients: maxClients > 0 ? maxClients : 8,
+    autoOffEnabled: data.autoOffEnabled !== false,
+    autoOffSeconds: autoOffSeconds >= 60 ? autoOffSeconds : 300
+  }
+}
+
+function validateConfig(raw, capabilities) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return { valid: false, error: "Config must be an object.", config: null }
+  }
+  const ssid = typeof raw.ssid === "string" ? raw.ssid : ""
+  const ssidLen = utf8ByteLength(ssid)
+  if (ssidLen < 1 || ssidLen > 32) {
+    return { valid: false, error: "SSID must be between 1 and 32 UTF-8 bytes.", config: null }
+  }
+  if (_hasForbiddenOrControl(ssid, false)) {
+    return { valid: false, error: "SSID contains forbidden or control characters.", config: null }
+  }
+
+  const security = typeof raw.security === "string" ? raw.security : ""
+  if (VALID_SECURITY.indexOf(security) < 0) {
+    return { valid: false, error: "Invalid encryption mode.", config: null }
+  }
+  if (capabilities && capabilities.security && capabilities.security[security]) {
+    const secCap = capabilities.security[security]
+    if (secCap.available === false) {
+      return {
+        valid: false,
+        error: secCap.reason || ("Encryption mode '" + security + "' is unavailable."),
+        config: null
+      }
+    }
+  }
+
+  const password = typeof raw.password === "string" ? raw.password : ""
+  if (security === "open") {
+    if (password !== "") {
+      return { valid: false, error: "Password must be empty when encryption is Open.", config: null }
+    }
+  } else {
+    if (password.length < 8 || password.length > 63) {
+      return { valid: false, error: "Password must be between 8 and 63 characters.", config: null }
+    }
+    if (_hasForbiddenOrControl(password, true)) {
+      return { valid: false, error: "Password contains forbidden, control, or non-ASCII characters.", config: null }
+    }
+  }
+
+  const band = typeof raw.band === "string" ? raw.band : ""
+  if (VALID_BANDS.indexOf(band) < 0) {
+    return { valid: false, error: "Invalid band.", config: null }
+  }
+  if (capabilities) {
+    const bState = bandOptionState(capabilities, band)
+    if (!bState.available) {
+      return {
+        valid: false,
+        error: bState.reason || ("Band " + band + " is unavailable."),
+        config: null
+      }
+    }
+  }
+
+  const range = maxClientsRange(capabilities)
+  if (typeof raw.maxClients !== "number" || !isFinite(raw.maxClients) || Math.floor(raw.maxClients) !== raw.maxClients) {
+    return { valid: false, error: "Max devices must be an integer.", config: null }
+  }
+  if (raw.maxClients < range.min || raw.maxClients > range.max) {
+    return {
+      valid: false,
+      error: "Max devices must be between " + range.min + " and " + range.max + ".",
+      config: null
+    }
+  }
+
+  return {
+    valid: true,
+    error: "",
+    config: {
+      ssid: ssid,
+      security: security,
+      password: security === "open" ? "" : password,
+      band: band,
+      maxClients: raw.maxClients
+    }
+  }
 }

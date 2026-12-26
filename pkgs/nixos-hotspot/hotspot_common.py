@@ -217,6 +217,29 @@ def update_runtime_config(
     return validated
 
 
+def merge_and_validate_config(current: dict[str, Any], patch: Any) -> dict[str, Any]:
+    if not isinstance(patch, dict):
+        raise ValidationError("Config patch must be a JSON object.")
+    extra = set(patch.keys()) - CONFIG_KEYS
+    if extra:
+        raise ValidationError(f"Unknown config keys: {', '.join(sorted(extra))}.")
+    merged = dict(current)
+    merged.update(patch)
+    if merged.get("security") == "open" and "password" not in patch:
+        merged["password"] = ""
+    return validate_config(merged)
+
+
+def save_runtime_config(
+    cfg: dict[str, Any],
+    config_path: Path | None = None,
+) -> dict[str, Any]:
+    validated = validate_config(cfg)
+    path = config_path or default_config_path()
+    _write_json_atomic_0600(path, validated)
+    return validated
+
+
 def build_status(
     *,
     state: str = "off",

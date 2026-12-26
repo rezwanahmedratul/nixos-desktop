@@ -179,4 +179,114 @@ assert.equal(hs.formatWifiQrPayload("cafe", "", "open"), "WIFI:T:nopass;S:cafe;;
 assert.equal(hs.formatWifiQrPayload("fast", "supersecret", "wpa3-sae"), "WIFI:T:SAE;S:fast;P:supersecret;;")
 assert.equal(hs.formatWifiQrPayload("", "secret", "wpa2-psk"), "")
 
+// ------------------------------------------------ #61 config validation, options & bounds
+assert.equal(hs.utf8ByteLength("abc"), 3)
+assert.equal(hs.utf8ByteLength("é"), 2)
+assert.equal(hs.utf8ByteLength("é".repeat(16)), 32)
+assert.equal(hs.utf8ByteLength("é".repeat(17)), 34)
+
+const encOpts = hs.encryptionOptions(caps)
+assert.equal(encOpts.length, 4)
+assert.equal(encOpts[0].value, "wpa2-psk")
+assert.equal(encOpts[0].label, "WPA2-PSK")
+assert.equal(encOpts[0].available, true)
+assert.equal(encOpts[3].value, "open")
+assert.equal(encOpts[3].label, "Open")
+
+const range = hs.maxClientsRange(caps)
+assert.equal(range.min, 1)
+assert.equal(range.max, 16)
+assert.equal(range.defaultValue, 8)
+const nullRange = hs.maxClientsRange(null)
+assert.equal(nullRange.min, 1)
+assert.equal(nullRange.max, 16)
+assert.equal(nullRange.defaultValue, 8)
+
+const validCfg = hs.validateConfig({
+  ssid: "studio-ap",
+  security: "wpa2-wpa3-mixed",
+  password: "ValidPassword1",
+  band: "2.4ghz",
+  maxClients: 8
+}, caps)
+assert.equal(validCfg.valid, true)
+assert.equal(validCfg.error, "")
+assert.equal(validCfg.config.ssid, "studio-ap")
+
+const validOpen = hs.validateConfig({
+  ssid: "guest-open",
+  security: "open",
+  password: "",
+  band: "2.4ghz",
+  maxClients: 1
+}, caps)
+assert.equal(validOpen.valid, true)
+assert.equal(validOpen.config.password, "")
+
+const badConfigs = [
+  ["empty ssid", { ssid: "", security: "wpa2-psk", password: "ValidPassword1", band: "2.4ghz", maxClients: 8 }],
+  ["utf8 > 32 bytes ssid", { ssid: "é".repeat(17), security: "wpa2-psk", password: "ValidPassword1", band: "2.4ghz", maxClients: 8 }],
+  ["forbidden char ssid", { ssid: "bad;ssid", security: "wpa2-psk", password: "ValidPassword1", band: "2.4ghz", maxClients: 8 }],
+  ["control char ssid", { ssid: "bad\nssid", security: "wpa2-psk", password: "ValidPassword1", band: "2.4ghz", maxClients: 8 }],
+  ["invalid security", { ssid: "ok", security: "wep", password: "ValidPassword1", band: "2.4ghz", maxClients: 8 }],
+  ["short password", { ssid: "ok", security: "wpa2-psk", password: "short", band: "2.4ghz", maxClients: 8 }],
+  ["long password", { ssid: "ok", security: "wpa2-psk", password: "a".repeat(64), band: "2.4ghz", maxClients: 8 }],
+  ["non-ascii password", { ssid: "ok", security: "wpa2-psk", password: "passéword1", band: "2.4ghz", maxClients: 8 }],
+  ["forbidden char password", { ssid: "ok", security: "wpa2-psk", password: "pass$word1", band: "2.4ghz", maxClients: 8 }],
+  ["open with password", { ssid: "ok", security: "open", password: "secret", band: "2.4ghz", maxClients: 8 }],
+  ["invalid band", { ssid: "ok", security: "wpa2-psk", password: "ValidPassword1", band: "6ghz", maxClients: 8 }],
+  ["blocked 5ghz band", { ssid: "ok", security: "wpa2-psk", password: "ValidPassword1", band: "5ghz", maxClients: 8 }],
+  ["maxClients 0", { ssid: "ok", security: "wpa2-psk", password: "ValidPassword1", band: "2.4ghz", maxClients: 0 }],
+  ["maxClients 17", { ssid: "ok", security: "wpa2-psk", password: "ValidPassword1", band: "2.4ghz", maxClients: 17 }],
+  ["maxClients float", { ssid: "ok", security: "wpa2-psk", password: "ValidPassword1", band: "2.4ghz", maxClients: 4.5 }]
+]
+for (const [label, cfg] of badConfigs) {
+  const res = hs.validateConfig(cfg, caps)
+  assert.equal(res.valid, false, `${label} should fail`)
+  assert.ok(res.error.length > 0, `${label} should report error`)
+}
+
+const capsNoSae = hs.normalizeCapabilities({
+  supported: true,
+  modes: ["p2p-go"],
+  bands: {
+    "2.4ghz": { available: true, frequency: 2437, channel: 6, reason: null },
+    "5ghz": { available: false, frequency: null, channel: null, reason: "no IR" }
+  },
+  security: {
+    "wpa2-psk": { available: true, reason: null },
+    "wpa2-wpa3-mixed": { available: true, reason: null },
+    "wpa3-sae": { available: false, reason: "SAE unsupported by driver" },
+    open: { available: true, reason: null }
+  },
+  uplink: { interface: "wlp0s20f3", type: "wifi", concurrentRequired: true },
+  maxClientsRange: { min: 1, max: 16, default: 8 }
+})
+const saeRes = hs.validateConfig({
+  ssid: "ok",
+  security: "wpa3-sae",
+  password: "ValidPassword1",
+  band: "2.4ghz",
+  maxClients: 8
+}, capsNoSae)
+assert.equal(saeRes.valid, false)
+assert.ok(saeRes.error.includes("SAE unsupported"))
+const encNoSae = hs.encryptionOptions(capsNoSae)
+assert.equal(encNoSae.find(o => o.value === "wpa3-sae").available, false)
+
+const normCfg = hs.normalizeConfig(JSON.stringify({
+  ssid: "my-ap",
+  security: "wpa2-psk",
+  password: "Password123",
+  band: "2.4ghz",
+  maxClients: 6,
+  autoOffEnabled: false,
+  autoOffSeconds: 180
+}))
+assert.equal(normCfg.ssid, "my-ap")
+assert.equal(normCfg.maxClients, 6)
+assert.equal(normCfg.autoOffEnabled, false)
+assert.equal(normCfg.autoOffSeconds, 180)
+assert.equal(hs.normalizeConfig(""), null)
+
 console.log("test-hotspot.js: all assertions passed")

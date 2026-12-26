@@ -159,6 +159,11 @@ if "call" in args:
         print(json.dumps({"type": "o", "data": "/fi/w1/wpa_supplicant1/Interfaces/0/PersistentGroups/0"}))
         sys.exit(0)
     if "GroupAdd" in args:
+        fail_once = STATE / "fail_next_group_add"
+        if fail_once.exists():
+            fail_once.unlink(missing_ok=True)
+            print("stub driver rejected GroupAdd", file=sys.stderr)
+            sys.exit(1)
         if fail_mode == "group_add":
             print("stub GroupAdd failure", file=sys.stderr)
             sys.exit(1)
@@ -494,10 +499,11 @@ class HotspotContractTest(unittest.TestCase):
                     stream.close()
         self.daemon_proc = None
 
-    def run_cli(self, *args, extra_env=None):
+    def run_cli(self, *args, extra_env=None, stdin_text=None):
         return subprocess.run(
             [sys.executable, str(SRC_DIR / "hotspot_cli.py"), *args],
             env=self.base_env(extra_env),
+            input=stdin_text,
             capture_output=True,
             text=True,
             timeout=10,
@@ -1142,6 +1148,161 @@ Station aa:bb:cc:dd:ee:01 (on p2p-wlp0s20-0)
         self.assertEqual(cl["clientCount"], 0)
         self.assertEqual(cl["maxClients"], 8)
         self.assertEqual(cl["idleSecondsRemaining"], 300)
+    # ── Slice 14: get-config seeds 0600 and returns password ────────────────
+    def test_get_config_seeds_0600_and_returns_password(self):
+        r = self.run_cli("get-config")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        cfg = json.loads(r.stdout)
+        self.assertEqual(cfg["ssid"], "zbook-hotspot")
+        self.assertEqual(cfg["security"], "wpa2-psk")
+        self.assertEqual(len(cfg["password"]), 12)
+        self.assertEqual(cfg["band"], "2.4ghz")
+        self.assertEqual(cfg["maxClients"], 8)
+        self.assertIs(cfg["autoOffEnabled"], True)
+        self.assertEqual(cfg["autoOffSeconds"], 300)
+
+        cfg_path = self.xdg_state / "nixos" / "hotspot.json"
+        self.assertTrue(cfg_path.exists())
+        self.assertEqual(stat.S_IMODE(cfg_path.stat().st_mode), 0o600)
+
+    # ── Slice 15: set-config/apply via stdin validates & preserves autoOff ──
+    def test_apply_via_stdin_rejects_invalid_and_persists_valid(self):
+        self.start_daemon()
+        r_get = self.run_cli("get-config")
+        self.assertEqual(r_get.returncode, 0, r_get.stderr)
+        orig_cfg = json.loads(r_get.stdout)
+        cfg_path = self.xdg_state / "nixos" / "hotspot.json"
+
+        bad_inputs = [
+            ("empty stdin", ""),
+            ("invalid json", "{not-json"),
+            ("empty ssid", json.dumps({"ssid": ""})),
+            ("utf8 >32 bytes", json.dumps({"ssid": "é" * 17})),
+            ("forbidden char ssid", json.dumps({"ssid": "bad;ssid"})),
+            ("short password", json.dumps({"password": "short"})),
+            ("forbidden char password", json.dumps({"password": "bad$password"})),
+            ("open with non-empty password", json.dumps({"security": "open", "password": "secret123"})),
+            ("invalid security", json.dumps({"security": "wep"})),
+            ("invalid band", json.dumps({"band": "6ghz"})),
+            ("maxClients 0", json.dumps({"maxClients": 0})),
+            ("maxClients 17", json.dumps({"maxClients": 17})),
+            ("unknown key", json.dumps({"bogus": 123})),
+        ]
+        for label, payload in bad_inputs:
+            with self.subTest(label=label):
+                r = self.run_cli("apply", stdin_text=payload)
+                self.assertNotEqual(r.returncode, 0, f"{label} should fail: {r.stdout} {r.stderr}")
+                self.assertEqual(json.loads(cfg_path.read_text(encoding="utf-8")), orig_cfg)
+
+        # Valid partial update omits autoOffEnabled/autoOffSeconds — they must be preserved
+        patch = {
+            "ssid": "studio-ap",
+            "security": "wpa3-sae",
+            "password": "StrongPassword9",
+            "maxClients": 12,
+        }
+        r_ok = self.run_cli("set-config", stdin_text=json.dumps(patch))
+        self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
+        st = json.loads(r_ok.stdout)
+        self.assertEqual(st["state"], "off")
+        self.assertEqual(st["ssid"], "studio-ap")
+        self.assertEqual(st["security"], "wpa3-sae")
+        self.assertEqual(st["maxClients"], 12)
+
+        saved = json.loads(cfg_path.read_text(encoding="utf-8"))
+        self.assertEqual(stat.S_IMODE(cfg_path.stat().st_mode), 0o600)
+        self.assertEqual(saved["ssid"], "studio-ap")
+        self.assertEqual(saved["security"], "wpa3-sae")
+        self.assertEqual(saved["password"], "StrongPassword9")
+        self.assertEqual(saved["maxClients"], 12)
+        self.assertIs(saved["autoOffEnabled"], True)
+        self.assertEqual(saved["autoOffSeconds"], 300)
+
+        # Switching to open without specifying password clears it cleanly
+        r_open = self.run_cli("apply", stdin_text=json.dumps({"security": "open"}))
+        self.assertEqual(r_open.returncode, 0, r_open.stderr)
+        saved_open = json.loads(cfg_path.read_text(encoding="utf-8"))
+        self.assertEqual(saved_open["security"], "open")
+        self.assertEqual(saved_open["password"], "")
+
+    # ── Slice 16: apply rejects unavailable band without dropping active AP ─
+    def test_apply_rejects_unavailable_band_without_stopping_active_hotspot(self):
+        self.start_daemon(extra_env={"STUB_UPLINK": "wlp0s20f3", "STUB_PHY": "no_ir"})
+        r_start = self.run_cli("start")
+        self.assertEqual(r_start.returncode, 0, r_start.stderr)
+        orig_cfg = json.loads((self.xdg_state / "nixos" / "hotspot.json").read_text(encoding="utf-8"))
+
+        r_bad = self.run_cli("apply", stdin_text=json.dumps({"band": "5ghz"}))
+        self.assertNotEqual(r_bad.returncode, 0)
+        self.assertIn("no IR", r_bad.stderr)
+        st = json.loads(r_bad.stdout)
+        self.assertEqual(st["state"], "on")
+        self.assertIs(st["active"], True)
+        self.assertTrue((self.stub_state / "go_active").exists())
+        self.assertFalse((self.stub_state / "sta_disconnected").exists())
+        self.assertEqual(
+            json.loads((self.xdg_state / "nixos" / "hotspot.json").read_text(encoding="utf-8")),
+            orig_cfg,
+        )
+
+    # ── Slice 17: apply restarts active hotspot cleanly with new parameters ─
+    def test_apply_restarts_active_hotspot_with_new_params(self):
+        self.start_daemon(extra_env={"STUB_UPLINK": "wlp0s20f3", "STUB_PHY": "no_ir"})
+        r_start = self.run_cli("start")
+        self.assertEqual(r_start.returncode, 0, r_start.stderr)
+        self.log_file.unlink(missing_ok=True)
+
+        patch = {
+            "ssid": "restarted-ap",
+            "security": "wpa2-wpa3-mixed",
+            "password": "NewPassword123",
+            "maxClients": 5,
+        }
+        r_apply = self.run_cli("apply", stdin_text=json.dumps(patch))
+        self.assertEqual(r_apply.returncode, 0, r_apply.stderr)
+        st = json.loads(r_apply.stdout)
+        self.assertEqual(st["state"], "on")
+        self.assertIs(st["active"], True)
+        self.assertEqual(st["ssid"], "restarted-ap")
+        self.assertEqual(st["security"], "wpa2-wpa3-mixed")
+        self.assertEqual(st["maxClients"], 5)
+        self.assertFalse((self.stub_state / "sta_disconnected").exists())
+
+        logs = read_logs(self.log_file)
+        add_pg = [e["args"] for e in logs if e["tool"] == "busctl" and "AddPersistentGroup" in e["args"]]
+        self.assertEqual(len(add_pg), 1)
+        self.assertEqual(add_pg[0][add_pg[0].index("ssid") : add_pg[0].index("ssid") + 3], ["ssid", "s", "restarted-ap"])
+        self.assertEqual(add_pg[0][add_pg[0].index("key_mgmt") : add_pg[0].index("key_mgmt") + 3], ["key_mgmt", "s", "WPA-PSK SAE"])
+        dm_calls = [e["args"] for e in logs if e["tool"] == "dnsmasq"]
+        self.assertEqual(len(dm_calls), 1)
+        self.assertIn("--dhcp-lease-max=5", dm_calls[0])
+
+        saved = json.loads((self.xdg_state / "nixos" / "hotspot.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved["ssid"], "restarted-ap")
+        self.assertEqual(saved["maxClients"], 5)
+
+    # ── Slice 18: apply failure rolls back active hotspot without dropping STA
+    def test_apply_failure_rolls_back_and_preserves_uplink(self):
+        self.start_daemon(extra_env={"STUB_UPLINK": "wlp0s20f3", "STUB_PHY": "no_ir"})
+        r_start = self.run_cli("start")
+        self.assertEqual(r_start.returncode, 0, r_start.stderr)
+        orig_cfg = json.loads((self.xdg_state / "nixos" / "hotspot.json").read_text(encoding="utf-8"))
+
+        # Next GroupAdd (for the new config) fails once; rollback GroupAdd succeeds.
+        (self.stub_state / "fail_next_group_add").write_text("1", encoding="utf-8")
+        r_apply = self.run_cli("apply", stdin_text=json.dumps({"ssid": "broken-ap"}))
+        self.assertNotEqual(r_apply.returncode, 0)
+        self.assertIn("GroupAdd", r_apply.stderr)
+        st = json.loads(r_apply.stdout)
+        self.assertEqual(st["state"], "on")
+        self.assertIs(st["active"], True)
+        self.assertEqual(st["ssid"], orig_cfg["ssid"])
+        self.assertTrue((self.stub_state / "go_active").exists())
+        self.assertFalse((self.stub_state / "sta_disconnected").exists())
+        self.assertEqual(
+            json.loads((self.xdg_state / "nixos" / "hotspot.json").read_text(encoding="utf-8")),
+            orig_cfg,
+        )
 
 
 if __name__ == "__main__":

@@ -15,6 +15,8 @@ from hotspot_common import (  # noqa: E402
     ValidationError,
     build_status,
     ensure_runtime_config,
+    merge_and_validate_config,
+    save_runtime_config,
     send_daemon_request,
     update_runtime_config,
 )
@@ -31,7 +33,18 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "command",
-        choices=("start", "stop", "toggle", "status", "capabilities", "clients", "set-auto-off"),
+        choices=(
+            "start",
+            "stop",
+            "toggle",
+            "status",
+            "capabilities",
+            "clients",
+            "set-auto-off",
+            "get-config",
+            "set-config",
+            "apply",
+        ),
         help="Hotspot action to perform.",
     )
     parser.add_argument(
@@ -59,11 +72,29 @@ def main(argv: list[str] | None = None) -> int:
         print(f"nixos-hotspot: config error: {exc}", file=sys.stderr)
         return 1
 
-    payload: dict = {"action": args.command}
-    if args.command in ("start", "toggle", "status", "clients", "set-auto-off"):
-        payload["config"] = cfg
-    if args.command == "set-auto-off":
-        payload["autoOffEnabled"] = cfg["autoOffEnabled"]
+    if args.command == "get-config":
+        _print_json(cfg)
+        return 0
+
+    if args.command in ("set-config", "apply"):
+        raw_stdin = sys.stdin.read()
+        if not raw_stdin.strip():
+            print("nixos-hotspot: expected JSON config payload on stdin", file=sys.stderr)
+            return 1
+        try:
+            patch = json.loads(raw_stdin)
+            new_cfg = merge_and_validate_config(cfg, patch)
+        except (ValidationError, json.JSONDecodeError) as exc:
+            print(f"nixos-hotspot: validation error: {exc}", file=sys.stderr)
+            return 1
+        payload: dict = {"action": "apply", "config": new_cfg}
+    else:
+        new_cfg = None
+        payload = {"action": args.command}
+        if args.command in ("start", "toggle", "status", "clients", "set-auto-off"):
+            payload["config"] = cfg
+        if args.command == "set-auto-off":
+            payload["autoOffEnabled"] = cfg["autoOffEnabled"]
 
     try:
         resp = send_daemon_request(socket_path, payload)
@@ -104,6 +135,13 @@ def main(argv: list[str] | None = None) -> int:
             }
         )
         return 0
+
+    if args.command in ("set-config", "apply") and resp.get("ok") and new_cfg is not None:
+        try:
+            save_runtime_config(new_cfg)
+        except (ValidationError, OSError) as exc:
+            print(f"nixos-hotspot: failed to save config: {exc}", file=sys.stderr)
+            return 1
 
     status = resp.get("status")
     if status is not None:
